@@ -175,7 +175,11 @@ export async function injectCoordinateGrid(page, gridType = 'pixel', interval, i
         ctx.moveTo(x, 0)
         ctx.lineTo(x, height)
         ctx.stroke()
-        const label = gridType === 'normalized_1000' ? Math.round((x / width) * 1000) : x
+        const label = gridType === 'normalized_1000'
+          ? Math.round((x / width) * 1000)
+          : gridType === 'percent'
+            ? `${Math.round((x / width) * 100)}%`
+            : x
         const text = String(label)
         const textWidth = ctx.measureText(text).width
         ctx.fillStyle = 'rgba(15, 23, 42, 0.85)'
@@ -190,7 +194,11 @@ export async function injectCoordinateGrid(page, gridType = 'pixel', interval, i
         ctx.moveTo(0, y)
         ctx.lineTo(width, y)
         ctx.stroke()
-        const label = gridType === 'normalized_1000' ? Math.round((y / height) * 1000) : y
+        const label = gridType === 'normalized_1000'
+          ? Math.round((y / height) * 1000)
+          : gridType === 'percent'
+            ? `${Math.round((y / height) * 100)}%`
+            : y
         const text = String(label)
         const textWidth = ctx.measureText(text).width
         ctx.fillStyle = 'rgba(15, 23, 42, 0.85)'
@@ -240,7 +248,7 @@ export async function injectSetOfMarks(page, isFullPage = false, fullDimensions 
         ? `position:absolute;top:0;left:0;width:${width}px;height:${height}px;pointer-events:none;z-index:2147483646;`
         : 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483646;'
 
-      const selector = 'button, a[href], input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="tab"], [role="menuitem"], [onclick]'
+      const selector = 'button, a[href], input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="textbox"], [role="combobox"], [role="tab"], [role="menuitem"], [contenteditable="true"], [onclick]'
       const candidates = Array.from(document.querySelectorAll(selector))
 
       const marks = []
@@ -293,7 +301,8 @@ export async function injectSetOfMarks(page, isFullPage = false, fullDimensions 
         box.appendChild(badge)
         container.appendChild(box)
 
-        const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('title') || el.getAttribute('placeholder') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
+        const inputValue = el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase()) ? el.value : ''
+        const name = (el.getAttribute('aria-label') || el.innerText || inputValue || el.getAttribute('title') || el.getAttribute('placeholder') || '').trim().replace(/\s+/g, ' ').slice(0, 80)
         marks.push({
           markId: counter,
           tag: el.tagName.toLowerCase(),
@@ -382,8 +391,9 @@ export async function executeVisualAct(page, options = {}) {
     }
   })
 
+  const isPixelCoordinateInput = coordinateType === 'pixel' || coordinateType === 'auto'
   const isPageCoord = coordinateMode === 'page' || (
-    coordinateMode === 'auto' && (
+    coordinateMode === 'auto' && isPixelCoordinateInput && (
       (Number(y) >= pageMetrics.viewportHeight && pageMetrics.documentHeight > pageMetrics.viewportHeight) ||
       (Number(x) >= pageMetrics.viewportWidth && pageMetrics.documentWidth > pageMetrics.viewportWidth)
     )
@@ -494,7 +504,9 @@ export async function executeVisualAct(page, options = {}) {
     }
     case 'scroll': {
       await page.mouse.move(clientX, clientY)
-      await page.mouse.wheel(Number(deltaX) || 0, Number(deltaY) || 100)
+      const dx = deltaX !== undefined && Number.isFinite(Number(deltaX)) ? Number(deltaX) : 0
+      const dy = deltaY !== undefined && Number.isFinite(Number(deltaY)) ? Number(deltaY) : 100
+      await page.mouse.wheel(dx, dy)
       break
     }
     case 'down': {
@@ -713,13 +725,13 @@ export function parseVisionCoordinates(output, marks = []) {
   }
 
   // 3. 匹配标签语法 <point x="100" y="200"> 或 <point y="200" x="100">
-  const tagMatch = text.match(/<point\s+[^>]*x=["']?(\d+(?:\.\d+)?)["']?[^>]*y=["']?(\d+(?:\.\d+)?)["']?[^>]*>/i)
-    || text.match(/<point\s+[^>]*y=["']?(\d+(?:\.\d+)?)["']?[^>]*x=["']?(\d+(?:\.\d+)?)["']?[^>]*>/i)
-  if (tagMatch) {
-    const isYFirst = text.indexOf('y=') < text.indexOf('x=')
-    const x = Number(isYFirst ? tagMatch[2] : tagMatch[1])
-    const y = Number(isYFirst ? tagMatch[1] : tagMatch[2])
-    return { x, y, source: 'point_tag' }
+  const xFirstTag = text.match(/<point\s+[^>]*\bx=["']?(\d+(?:\.\d+)?)["']?[^>]*\by=["']?(\d+(?:\.\d+)?)["']?[^>]*>/i)
+  if (xFirstTag) {
+    return { x: Number(xFirstTag[1]), y: Number(xFirstTag[2]), source: 'point_tag' }
+  }
+  const yFirstTag = text.match(/<point\s+[^>]*\by=["']?(\d+(?:\.\d+)?)["']?[^>]*\bx=["']?(\d+(?:\.\d+)?)["']?[^>]*>/i)
+  if (yFirstTag) {
+    return { x: Number(yFirstTag[2]), y: Number(yFirstTag[1]), source: 'point_tag' }
   }
 
   // 4. 匹配显式坐标赋值，如 x: 120, y: 350 或 x=120, y=350
@@ -804,7 +816,7 @@ export async function findVisualElementByDescription(page, description) {
         const alt = (el.getAttribute('alt') || '').toLowerCase().trim()
         const val = (typeof el.value === 'string' && tagName === 'input' ? el.value : '').toLowerCase().trim()
 
-        const targetTexts = [ariaLabel, innerText, placeholder, title, alt, val].filter(Boolean)
+        const targetTexts = Array.from(new Set([ariaLabel, innerText, placeholder, title, alt, val].filter(Boolean)))
         if (targetTexts.length === 0) continue
 
         let textScore = 0
@@ -867,14 +879,15 @@ export async function findVisualElementByDescription(page, description) {
 
         // 7. 视口内优先加成（同等匹配度下优先当前视口内可见元素）
         const inViewport = (rect.top < vpHeight && rect.bottom > 0 && rect.left < vpWidth && rect.right > 0)
+        const clientCenterX = Math.round(rect.left + rect.width / 2)
+        const clientCenterY = Math.round(rect.top + rect.height / 2)
+        const centerInViewport = clientCenterX >= 0 && clientCenterX < vpWidth && clientCenterY >= 0 && clientCenterY < vpHeight
         if (inViewport) {
           totalScore += 10
         }
 
         if (totalScore > highestScore) {
           highestScore = totalScore
-          const clientCenterX = Math.round(rect.left + rect.width / 2)
-          const clientCenterY = Math.round(rect.top + rect.height / 2)
           const pageCenterX = Math.round(scrollX + rect.left + rect.width / 2)
           const pageCenterY = Math.round(scrollY + rect.top + rect.height / 2)
 
@@ -883,13 +896,14 @@ export async function findVisualElementByDescription(page, description) {
             tag: tagName,
             role: elRole,
             text: (innerText || ariaLabel || placeholder || title || alt || '').slice(0, 50),
-            x: inViewport ? clientCenterX : pageCenterX,
-            y: inViewport ? clientCenterY : pageCenterY,
+            x: centerInViewport ? clientCenterX : pageCenterX,
+            y: centerInViewport ? clientCenterY : pageCenterY,
             clientX: clientCenterX,
             clientY: clientCenterY,
             pageX: pageCenterX,
             pageY: pageCenterY,
             inViewport,
+            centerInViewport,
             rect: {
               left: Math.round(rect.left),
               top: Math.round(rect.top),
@@ -927,7 +941,7 @@ export class VisionGrounder {
     })
   }
 
-  getMarks(pageId) {
+  getMarks(pageId, currentUrl) {
     if (!pageId) return null
     const entry = this.pageMarks.get(pageId)
     if (!entry) return null
@@ -935,10 +949,15 @@ export class VisionGrounder {
       this.pageMarks.delete(pageId)
       return null
     }
+    if (currentUrl && entry.url && entry.url !== currentUrl) {
+      this.pageMarks.delete(pageId)
+      return null
+    }
     return entry
   }
 
   async groundAndClick(page, options = {}) {
+    const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : (this.settings || {})
     const {
       description,
       x,
@@ -951,7 +970,7 @@ export class VisionGrounder {
       grid = true,
       som = false,
       visionApi,
-      highlight = true,
+      highlight = configured?.visualHighlight ?? true,
       text,
       key,
     } = options
@@ -978,7 +997,7 @@ export class VisionGrounder {
     // 情况 B：提供 Set-of-Marks 标记编号
     if (markId != null) {
       const pageId = options.pageId
-      const cached = this.getMarks(pageId)
+      const cached = this.getMarks(pageId, page.url())
       let mark = cached?.marks?.find(m => m.markId === Number(markId))
       let shotPath = undefined
 
@@ -1032,10 +1051,10 @@ export class VisionGrounder {
     }
 
     // 情况 C：检查是否有可用的 Vision Model API (OpenAI 兼容端点 / 自定义配置)
-    const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : (this.settings || {})
     const apiKey = visionApi?.apiKey || configured?.visionApiKey || process.env.VISION_API_KEY || process.env.OPENAI_API_KEY
     const baseUrl = visionApi?.baseUrl || configured?.visionBaseUrl || process.env.VISION_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1'
     const model = visionApi?.model || configured?.visionModel || process.env.VISION_MODEL || 'gpt-4o'
+    let visionFallbackReason
 
     if (apiKey) {
       // 捕获带有网格或标注的高清晰度视觉截图
@@ -1048,65 +1067,74 @@ export class VisionGrounder {
       const prompt = `You are a GUI visual grounding agent. Locate the target element: "${description}" in the web screenshot. Return the target center coordinates as JSON: {"x": <number>, "y": <number>}. The image dimensions are ${shot.width}x${shot.height} pixels.`
 
       const apiEndpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`
-      const resp = await fetch(apiEndpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: prompt },
-                {
-                  type: 'image_url',
-                  image_url: { url: shot.base64 },
-                },
-              ],
-            },
-          ],
-          max_tokens: 300,
-          temperature: 0.1,
-        }),
-      })
+      try {
+        const resp = await fetch(apiEndpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: prompt },
+                  {
+                    type: 'image_url',
+                    image_url: { url: shot.base64 },
+                  },
+                ],
+              },
+            ],
+            max_tokens: 300,
+            temperature: 0.1,
+          }),
+          signal: AbortSignal.timeout(Math.max(Number(configured?.timeoutMs) || 10000, 30000)),
+        })
 
-      if (resp.ok) {
-        const body = await resp.json()
-        const reply = body.choices?.[0]?.message?.content || ''
-        const coords = parseVisionCoordinates(reply, shot.marks || [])
-        if (coords) {
-          const actResult = await executeVisualAct(page, {
-            action,
-            x: coords.x,
-            y: coords.y,
-            coordinateType: 'pixel',
-            text,
-            key,
-            highlight,
-          })
-          return {
-            groundedBy: 'vision_model',
-            modelUsed: model,
-            visionReply: reply,
-            screenshotPath: shot.path,
-            ...actResult,
+        if (resp.ok) {
+          const body = await resp.json()
+          const reply = body.choices?.[0]?.message?.content || ''
+          const coords = parseVisionCoordinates(reply, shot.marks || [])
+          if (coords) {
+            const actResult = await executeVisualAct(page, {
+              action,
+              x: coords.x,
+              y: coords.y,
+              coordinateType: 'pixel',
+              text,
+              key,
+              highlight,
+            })
+            return {
+              groundedBy: 'vision_model',
+              modelUsed: model,
+              visionReply: reply,
+              screenshotPath: shot.path,
+              ...actResult,
+            }
           }
+          visionFallbackReason = 'vision_response_unparseable'
+        } else {
+          visionFallbackReason = `vision_http_${resp.status}`
         }
+      } catch (err) {
+        visionFallbackReason = err?.name === 'TimeoutError' ? 'vision_timeout' : 'vision_request_failed'
       }
     }
 
     // 情况 D：本地 DOM 视口/文档包围盒视觉兜底
     const localMatch = await findVisualElementByDescription(page, description)
     if (localMatch) {
+      const useViewport = localMatch.centerInViewport ?? localMatch.inViewport
       const actResult = await executeVisualAct(page, {
         action,
-        x: localMatch.inViewport ? localMatch.x : (localMatch.pageX ?? localMatch.x),
-        y: localMatch.inViewport ? localMatch.y : (localMatch.pageY ?? localMatch.y),
+        x: useViewport ? localMatch.x : (localMatch.pageX ?? localMatch.x),
+        y: useViewport ? localMatch.y : (localMatch.pageY ?? localMatch.y),
         coordinateType: 'pixel',
-        coordinateMode: localMatch.inViewport ? 'viewport' : 'page',
+        coordinateMode: useViewport ? 'viewport' : 'page',
         autoScroll: true,
         text,
         key,
@@ -1114,6 +1142,7 @@ export class VisionGrounder {
       })
       return {
         groundedBy: 'dom_visual_rect',
+        ...(visionFallbackReason ? { visionFallbackReason } : {}),
         matchedElement: { tag: localMatch.tag, role: localMatch.role, text: localMatch.text, inViewport: localMatch.inViewport },
         ...actResult,
       }
@@ -1124,6 +1153,7 @@ export class VisionGrounder {
     return {
       success: false,
       groundedBy: 'none',
+      ...(visionFallbackReason ? { visionFallbackReason } : {}),
       message: `Could not resolve visual coordinates for description: "${description}". A coordinate grid screenshot has been saved to: ${fallbackShot.path}. Please supply explicit coordinates (x, y) to browser_visual_act.`,
       screenshotPath: fallbackShot.path,
       viewport: fallbackShot.viewport,

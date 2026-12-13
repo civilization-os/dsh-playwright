@@ -92,6 +92,7 @@ test('parseVisionCoordinates extracts coordinates from varied VLM formats', () =
   // Point tag
   assert.deepEqual(parseVisionCoordinates('<point x="220" y="330">'), { x: 220, y: 330, source: 'point_tag' })
   assert.deepEqual(parseVisionCoordinates('<point y="330" x="220">'), { x: 220, y: 330, source: 'point_tag' })
+  assert.deepEqual(parseVisionCoordinates('Note x=0 earlier, click <point y="330" x="220">'), { x: 220, y: 330, source: 'point_tag' })
 
   // Explicit assign
   assert.deepEqual(parseVisionCoordinates('I found the button at x: 640, y: 480.'), { x: 640, y: 480, source: 'explicit_assign' })
@@ -461,4 +462,54 @@ test('visualClick with description suffix auto-scrolls and clicks deep DOM eleme
   assert.equal(clickRes.action, 'click')
   assert.equal(await page.evaluate(() => window._deepSaved), true, 'Deep button should have received the click event')
   assert.ok(await page.evaluate(() => window.scrollY > 1800), 'Page should have scrolled to center the deep button')
+})
+
+test('VisionGrounder invalidates cached marks when page URL changes', () => {
+  const grounder = new VisionGrounder({ read: async () => defaults }, '')
+  grounder.saveMarks('page-1', [{ markId: 1, centerX: 10, centerY: 20 }], false, 'https://a.example.com/')
+  assert.ok(grounder.getMarks('page-1', 'https://a.example.com/'))
+  assert.equal(grounder.getMarks('page-1', 'https://b.example.com/'), null)
+})
+
+test('executeVisualAct keeps normalized_1000 viewport-relative in auto mode and honors scroll deltaY: 0', async () => {
+  const wheelCalls = []
+  const fakePage = {
+    url: () => 'https://example.com/',
+    title: async () => 'Test',
+    viewportSize: () => ({ width: 1000, height: 800 }),
+    evaluate: async () => ({
+      viewportWidth: 1000,
+      viewportHeight: 800,
+      scrollX: 0,
+      scrollY: 0,
+      documentWidth: 1000,
+      documentHeight: 3000,
+    }),
+    mouse: {
+      move: async () => {},
+      click: async () => {},
+      wheel: async (dx, dy) => { wheelCalls.push([dx, dy]) },
+    },
+  }
+
+  const normAct = await executeVisualAct(fakePage, {
+    action: 'click',
+    x: 500,
+    y: 850,
+    coordinateType: 'normalized_1000',
+    coordinateMode: 'auto',
+    highlight: false,
+  })
+  assert.equal(normAct.coordinates.y, Math.round((850 / 1000) * 800))
+  assert.equal(normAct.coordinates.scrolled, false)
+
+  await executeVisualAct(fakePage, {
+    action: 'scroll',
+    x: 500,
+    y: 400,
+    deltaX: 240,
+    deltaY: 0,
+    highlight: false,
+  })
+  assert.deepEqual(wheelCalls, [[240, 0]])
 })

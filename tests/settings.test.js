@@ -9,7 +9,7 @@ import { once } from 'node:events'
 import { SettingsStore, defaults, discoverBrowsers } from '../src/settings.js'
 import { launchTestBrowser } from './browser.helper.js'
 import { createWebHandler } from '../src/web.js'
-import { BrowserManager, isAuthExposedForUrl, redactHeaders, assertStringRecord, resolveDownloadPath } from '../src/browser.js'
+import { BrowserManager, isAuthExposedForUrl, redactHeaders, assertStringRecord, resolveDownloadPath, selectBrowser } from '../src/browser.js'
 import { RunbookStore } from '../src/runbooks.js'
 import { losslessJson } from '../src/browser.js'
 import { BrowserController } from '../src/client/controller.js'
@@ -36,6 +36,10 @@ test('settings persist validated browser and display values', async t => {
   assert.deepEqual(await store.read(), saved)
   assert.equal((await readFile(path, 'utf8')).includes('chrome'), true)
   await assert.rejects(store.write({ ...saved, timeoutMs: 0 }))
+  await assert.rejects(store.write({ ...saved, visionBaseUrl: 'javascript:alert(1)' }))
+  const withVision = await store.write({ ...saved, visionBaseUrl: 'https://api.openai.com/v1', visionModel: 'gpt-4o', visualHighlight: false })
+  assert.equal(withVision.visionBaseUrl, 'https://api.openai.com/v1')
+  assert.equal(withVision.visualHighlight, false)
 })
 
 test('browser discovery de-duplicates platform candidates', async () => {
@@ -1330,4 +1334,43 @@ test('browser_tabs reload action reloads page successfully', async t => {
   const initialReloads = reloads
   await manager.tabs('reload', pageId)
   assert.ok(reloads > initialReloads, 'Page should have triggered reload')
+})
+
+test('selectBrowser auto falls back to Edge when Chrome is absent', () => {
+  const onlyEdge = [{ id: 'msedge', path: 'C:\\Edge\\msedge.exe' }]
+  assert.deepEqual(selectBrowser('auto', onlyEdge), onlyEdge[0])
+  const both = [{ id: 'msedge', path: 'edge' }, { id: 'chrome', path: 'chrome' }]
+  assert.equal(selectBrowser('auto', both).id, 'chrome')
+  assert.equal(selectBrowser('msedge', both).id, 'msedge')
+})
+
+test('snapshot rejects invalid snapshotId formats and viewport works without settings.read', async () => {
+  const manager = new BrowserManager({}, '')
+  await assert.rejects(manager.snapshot({ snapshotId: '../secrets' }), /Invalid snapshot id/)
+  manager.page = async () => ({ viewportSize: () => null })
+  const vp = await manager.viewport({ action: 'get', pageId: 'page-1' })
+  assert.equal(vp.width, defaults.width)
+  assert.equal(vp.height, defaults.height)
+})
+
+test('browser route block with urlPattern aborts matching scripts without resourceTypes filter', async () => {
+  const routes = []
+  const fakeContext = {
+    route: async (pattern, handler) => { routes.push({ pattern, handler }) },
+    unroute: async () => {},
+  }
+  const manager = new BrowserManager({ read: async () => defaults }, '')
+  manager.ensureContext = async () => fakeContext
+
+  await manager.route('block', { urlPattern: '**/analytics/*' })
+  assert.equal(routes.length, 1)
+  let aborted = false
+  let continued = false
+  await routes[0].handler({
+    request: () => ({ resourceType: () => 'script', url: () => 'https://example.com/analytics/tracker.js' }),
+    abort: async () => { aborted = true },
+    continue: async () => { continued = true },
+  })
+  assert.equal(aborted, true)
+  assert.equal(continued, false)
 })

@@ -53,6 +53,13 @@ function BrowserSettings({ t, useBrowser, request }) {
       <label className="dsh-pw-wide"><span><strong>{t('trustedOrigins')}</strong><br /><small className="dsh-pw-field-desc">{t('trustedOriginsDesc')}</small></span><textarea rows={3} value={(draft.trustedOrigins || []).join('\n')} placeholder={t('trustedOriginsPlaceholder')} onChange={event => edit({ trustedOrigins: event.target.value.split('\n') })} /></label>
       <div className="dsh-pw-actions"><button type="button" disabled={state.saving} onClick={save}>{t(state.saving ? 'saving' : 'save')}</button></div>
     </div></section>
+    <section className="dsh-pw-card"><header><div><h3>{t('visionSettings')}</h3><p className="dsh-pw-card-desc">{t('visionSettingsIntro')}</p></div></header><div className="dsh-pw-form">
+      <label className="dsh-pw-wide"><span><strong>{t('visualHighlight')}</strong><br /><small className="dsh-pw-field-desc">{t('visualHighlightDesc')}</small></span><span className="dsh-pw-mode"><button type="button" aria-pressed={draft.visualHighlight !== false} onClick={() => edit({ visualHighlight: true })}>{t('enabled')}</button><button type="button" aria-pressed={draft.visualHighlight === false} onClick={() => edit({ visualHighlight: false })}>{t('disabled')}</button></span></label>
+      <label>{t('visionBaseUrl')}<input type="url" value={draft.visionBaseUrl || ''} placeholder={t('visionBaseUrlPlaceholder')} onChange={event => edit({ visionBaseUrl: event.target.value })} /></label>
+      <label>{t('visionModel')}<input type="text" value={draft.visionModel || ''} placeholder={t('visionModelPlaceholder')} onChange={event => edit({ visionModel: event.target.value })} /></label>
+      <label className="dsh-pw-wide">{t('visionApiKey')}<input type="password" autoComplete="off" value={draft.visionApiKey || ''} placeholder={t('visionApiKeyPlaceholder')} onChange={event => edit({ visionApiKey: event.target.value })} /></label>
+      <div className="dsh-pw-actions"><button type="button" disabled={state.saving} onClick={save}>{t(state.saving ? 'saving' : 'save')}</button></div>
+    </div></section>
     <section className="dsh-pw-card"><header><h3>{t('checks')}</h3></header><div className="dsh-pw-checks">
       <Check label={t('chrome')} ok={found('chrome')} value={browserPath('chrome') || t('missing')} />
       <Check label={t('msedge')} ok={found('msedge')} value={browserPath('msedge') || t('missing')} />

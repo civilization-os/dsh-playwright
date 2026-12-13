@@ -3,7 +3,7 @@ import { mkdir, rm, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, basename, resolve, extname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { discoverBrowsers } from './settings.js'
+import { discoverBrowsers, defaults } from './settings.js'
 import { projectElementFingerprint, projectSnapshot } from './snapshot.js'
 import {
   normalizeCoordinates,
@@ -182,6 +182,9 @@ export class BrowserManager {
     const snapshotDir = join(baseDir, 'snapshots')
 
     if (snapshotId) {
+      if (!/^s-[a-z0-9-]+$/i.test(String(snapshotId))) {
+        throw new Error(`Invalid snapshot id: ${snapshotId}`)
+      }
       let cached = this.snapshots.get(snapshotId)
       if (!cached) {
         try {
@@ -393,26 +396,35 @@ export class BrowserManager {
   }
   async wait(pageId, text, url, requestedFrameId, networkIdle, networkUrl) {
     if (!text && !url && !networkIdle && !networkUrl) throw new Error('Provide text, url, networkIdle, or networkUrl to wait for.')
-    const page = await this.page(pageId); const target = this.resolveFrame(pageId, page, requestedFrameId); const configured = await this.settings.read()
+    const page = await this.page(pageId); const id = pageId || this.track(page); const target = this.resolveFrame(id, page, requestedFrameId); const configured = await this.settings.read()
     if (text) await target.frame.getByText(text).first().waitFor({ state: 'visible', timeout: configured.timeoutMs })
     if (url) await target.frame.waitForURL(url, { timeout: configured.timeoutMs })
-    if (networkIdle) await page.waitForLoadState('networkidle', { timeout: configured.timeoutMs }).catch(() => {})
+    let networkIdleWaited
+    let networkIdleTimedOut
+    if (networkIdle) {
+      try {
+        await page.waitForLoadState('networkidle', { timeout: configured.timeoutMs })
+        networkIdleWaited = true
+      } catch {
+        networkIdleTimedOut = true
+      }
+    }
     let matchedResponseUrl
     if (networkUrl) {
       const resp = await page.waitForResponse(response => response.url().toLowerCase().includes(String(networkUrl).toLowerCase()), { timeout: configured.timeoutMs })
       matchedResponseUrl = safeUrl(resp.url())
     }
-    this.record(pageId, compactJson({
+    this.record(id, compactJson({
       type: 'wait', frameUrl: safeUrl(target.frame.url()), expectsText: Boolean(text) || undefined, expectsUrl: Boolean(url) || undefined,
       networkIdle: Boolean(networkIdle) || undefined, networkUrl: networkUrl ? safeUrl(networkUrl) : undefined,
     }))
     return compactJson({
-      pageId, frameId: target.id, frameUrl: safeUrl(target.frame.url()), url: safeUrl(page.url()), title: cleanText(await page.title(), 300),
-      networkIdleWaited: Boolean(networkIdle) || undefined, matchedResponseUrl: matchedResponseUrl || undefined,
+      pageId: id, frameId: target.id, frameUrl: safeUrl(target.frame.url()), url: safeUrl(page.url()), title: cleanText(await page.title(), 300),
+      networkIdleWaited, networkIdleTimedOut, matchedResponseUrl: matchedResponseUrl || undefined,
     })
   }
   async query(pageId, requestedFrameId, scopeCss, read, attribute) {
-    const page = await this.page(pageId); const target = this.resolveFrame(pageId, page, requestedFrameId); const locator = target.frame.locator(assertCss(scopeCss)); let value
+    const page = await this.page(pageId); const id = pageId || this.track(page); const target = this.resolveFrame(id, page, requestedFrameId); const locator = target.frame.locator(assertCss(scopeCss)); let value
     if (read === 'count') value = await locator.evaluateAll(elements => elements.filter(element => { const box = element.getBoundingClientRect(); const style = getComputedStyle(element); return box.width > 0 && box.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' }).length)
     else {
       if (await locator.count() !== 1 || !(await locator.isVisible())) throw new Error('DOM query requires one visible target.')
@@ -432,7 +444,7 @@ export class BrowserManager {
       else if (read === 'attribute') { if (!/^(aria-[a-z-]+|alt|class|id|name|role|title|type)$/.test(attribute || '')) throw new Error('Unsupported attribute name.'); value = await locator.getAttribute(attribute) }
       else throw new Error('Unsupported DOM read.')
     }
-    return compactJson({ pageId, frameId: target.id, frameUrl: safeUrl(target.frame.url()), read, value })
+    return compactJson({ pageId: id, frameId: target.id, frameUrl: safeUrl(target.frame.url()), read, value })
   }
   async currentUrl(pageId) { return safeUrl((await this.page(pageId)).url()) }
   trackRequest(pageId, request) {
@@ -485,10 +497,11 @@ export class BrowserManager {
       let postDataTruncated = false
       let postDataBytes = 0
       if (hasPostData) {
-        postDataBytes = Buffer.byteLength(rawPostData, 'utf8')
+        const rawBuffer = Buffer.from(rawPostData, 'utf8')
+        postDataBytes = rawBuffer.length
         const limit = Math.min(Math.max(Number(maxBodyBytes) || 64 * 1024, 1), MAX_NETWORK_BODY_BYTES)
         if (postDataBytes > limit) {
-          postData = rawPostData.slice(0, limit)
+          postData = rawBuffer.subarray(0, limit).toString('utf8')
           postDataTruncated = true
         } else {
           postData = rawPostData
@@ -643,7 +656,7 @@ export class BrowserManager {
         }
       }
       if (body !== undefined) {
-        const formValues = isPlainObject(body) ? body : (typeof body === 'string' ? JSON.parse(body || '{}') : {})
+        const formValues = isPlainObject(body) ? body : (typeof body === 'string' ? parseJsonSafe(body || '{}', 'body') : {})
         for (const [k, v] of Object.entries(formValues)) {
           if (!multipart[k]) multipart[k] = String(v)
         }
@@ -768,7 +781,7 @@ export class BrowserManager {
         responseBodyBuffer = await response.body().catch(() => undefined)
         if (responseBodyBuffer && responseBodyBuffer.length <= MAX_NETWORK_BODY_READ_BYTES) {
           bodyText = responseBodyBuffer.subarray(0, outputLimit).toString('utf8')
-          if (contentType.includes('application/json') || (contentType.includes('json') && bodyText.trim().startsWith('{'))) {
+          if (contentType.includes('json')) {
             try { parsedJson = JSON.parse(bodyText) } catch { /* ignore non-standard json */ }
           }
         }
@@ -898,11 +911,13 @@ export class BrowserManager {
   }
   trajectory(pageId) { const value = this.trajectories.get(pageId); if (!value) throw new Error('The current page has no browser trajectory.'); return structuredClone(value) }
   record(pageId, step) { const value = this.trajectories.get(pageId); if (!value) return; value.steps.push(step); if (value.steps.length > 100) value.steps.splice(1, value.steps.length - 100) }
-  async screenshot(pageId) { const page = await this.page(pageId); const directory = join(this.home, 'screenshots'); await mkdir(directory, { recursive: true }); const path = join(directory, `${Date.now()}.png`); await page.screenshot({ path, fullPage: false }); return { pageId, path, url: safeUrl(page.url()) } }
+  async screenshot(pageId) { const page = await this.page(pageId); const id = pageId || this.track(page); const directory = join(this.home, 'screenshots'); await mkdir(directory, { recursive: true }); const path = join(directory, `${Date.now()}.png`); await page.screenshot({ path, fullPage: false }); return { pageId: id, path, url: safeUrl(page.url()) } }
   async visualAct(options = {}) {
     const page = await this.page(options.pageId)
     const id = this.track(page)
-    const result = await executeVisualAct(page, options)
+    const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : defaults
+    const highlight = options.highlight !== undefined ? options.highlight : (configured.visualHighlight ?? true)
+    const result = await executeVisualAct(page, { ...options, highlight, timeoutMs: options.timeoutMs ?? configured.timeoutMs })
     this.record(id, { type: 'visual_act', action: result.action, x: result.coordinates.x, y: result.coordinates.y })
     return { pageId: id, ...result }
   }
@@ -918,7 +933,9 @@ export class BrowserManager {
   async visualClick(options = {}) {
     const page = await this.page(options.pageId)
     const id = this.track(page)
-    const result = await this.vision.groundAndClick(page, { ...options, pageId: id })
+    const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : defaults
+    const highlight = options.highlight !== undefined ? options.highlight : (configured.visualHighlight ?? true)
+    const result = await this.vision.groundAndClick(page, { ...options, highlight, pageId: id })
     if (result?.coordinates) {
       this.record(id, { type: 'visual_click', action: result.action, x: result.coordinates.x, y: result.coordinates.y })
     }
@@ -940,10 +957,11 @@ export class BrowserManager {
           let current = document.body
           for (const segment of segments) {
             if (!segment || !current) return null
-            const match = segment.match(/^([a-z0-9_-]+)(?:#([^:]+))?:nth-of-type\((\d+)\)$/i)
+            const match = segment.match(/^([a-z0-9_-]+)(?:#(.+))?:nth-of-type\((\d+)\)$/i)
             if (!match) {
               try {
-                current = current.querySelector(`:scope > ${segment}`) || current.querySelector(segment)
+                const container = current.shadowRoot || current
+                current = container.querySelector(`:scope > ${segment}`) || container.querySelector(segment)
               } catch {
                 return null
               }
@@ -982,13 +1000,23 @@ export class BrowserManager {
         const elByPath = resolvePath(targetPath)
         if (elByPath && checkFp(elByPath)) return elByPath
 
-        const idMatch = targetPath ? targetPath.match(/#([a-zA-Z0-9_-]+)/) : null
+        const lastSegment = targetPath ? targetPath.split('>').pop() : ''
+        const idMatch = lastSegment ? lastSegment.match(/#(.+?):nth-of-type\(\d+\)$/) || lastSegment.match(/#([^:>]+)/) : null
         if (idMatch) {
           const elById = document.getElementById(idMatch[1])
           if (elById && checkFp(elById)) return elById
         }
 
-        const candidates = Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role],[contenteditable="true"]'))
+        const selector = 'a[href],button,input,textarea,select,[role],[contenteditable="true"],summary,label[for],[tabindex]'
+        const roots = [document.body]
+        for (let i = 0; i < roots.length; i += 1) {
+          const scope = roots[i]
+          if (!scope) continue
+          for (const el of scope.querySelectorAll('*')) {
+            if (el.shadowRoot) roots.push(el.shadowRoot)
+          }
+        }
+        const candidates = roots.flatMap(scope => scope ? Array.from(scope.querySelectorAll(selector)) : [])
         const matched = candidates.filter(checkFp)
         if (matched.length === 1) return matched[0]
 
@@ -1100,12 +1128,14 @@ export class BrowserManager {
       return { id, type: 'mock', pattern: options.urlPattern, status: 'active' }
     }
     if (action === 'block') {
+      const hasPattern = Boolean(options.urlPattern)
       const pattern = options.urlPattern || '**/*'
-      const resourceTypes = Array.isArray(options.resourceTypes) ? options.resourceTypes : ['image', 'media', 'font']
+      const hasResourceTypes = Array.isArray(options.resourceTypes) && options.resourceTypes.length > 0
+      const resourceTypes = hasResourceTypes ? options.resourceTypes : (hasPattern ? [] : ['image', 'media', 'font'])
       const id = `route-${randomUUID().slice(0, 8)}`
       const handler = async route => {
         const type = route.request().resourceType()
-        if (resourceTypes.includes(type) || (options.urlPattern && route.request().url().includes(options.urlPattern))) {
+        if (resourceTypes.length === 0 || resourceTypes.includes(type)) {
           await route.abort()
         } else {
           await route.continue()
@@ -1261,7 +1291,7 @@ function isPlainObject(value) { return Boolean(value) && typeof value === 'objec
 function mergeJson(base, patch) { return Object.fromEntries([...new Set([...Object.keys(base), ...Object.keys(patch)])].map(key => [key, isPlainObject(base[key]) && isPlainObject(patch[key]) ? mergeJson(base[key], patch[key]) : Object.hasOwn(patch, key) ? patch[key] : base[key]])) }
 function jsonKeys(value) { try { const parsed = JSON.parse(Buffer.isBuffer(value) ? value.toString('utf8') : String(value)); return isPlainObject(parsed) ? Object.keys(parsed).slice(0, 30) : [] } catch { return [] } }
 function assertCss(value) { const selector = String(value || '').trim(); if (!selector || selector.length > 300 || selector.includes('\0')) throw new Error('Invalid CSS scope.'); return selector }
-function selectBrowser(preference, browsers) { return preference === 'auto' ? browsers.find(item => item.id === 'chrome') ?? browsers.find(item => item.id === preference) : browsers.find(item => item.id === preference) }
+export function selectBrowser(preference, browsers) { return preference === 'auto' ? browsers.find(item => item.id === 'chrome') ?? browsers[0] : browsers.find(item => item.id === preference) }
 
 export {
   normalizeCoordinates,
