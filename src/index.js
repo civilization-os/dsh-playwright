@@ -56,17 +56,47 @@ export async function apply(ctx, config) {
   register('browser_open', 'Open an HTTP(S) URL in a managed page. Returns identity only; call browser_snapshot for an unknown page.', {
     pageId: optionalText, url: text,
   }, args => browser.open(args.pageId, assertWebUrl(args.url)))
-  register('browser_snapshot', 'Read a bounded interactive projection of the page or one frame. Supports query/role filtering, pagination (offset/limit), disk persistence (savePath), and querying cached snapshots by snapshotId without re-evaluating the DOM. Use form mode to identify fields through labels, groups, table structure, and nearby visible text. Inferred labels include confidence and evidence.', {
-    pageId: optionalText, frameId: optionalText, limit: { type: 'number' }, scopeCss: optionalText, includeCandidates: { type: 'boolean' }, mode: { type: 'string', enum: ['interactive', 'form'] },
+  register('browser_snapshot', 'Read a bounded interactive projection of the page or one frame. mode="aria" uses Playwright native AI ariaSnapshot (compact semantic YAML with short refs like e2 / f1e3 and embedded iframes). Supports query/role filtering, pagination (offset/limit), disk persistence (savePath), and querying cached snapshots by snapshotId without re-evaluating the DOM. Use form mode to identify fields through labels, groups, table structure, and nearby visible text.', {
+    pageId: optionalText, frameId: optionalText, limit: { type: 'number' }, scopeCss: optionalText, includeCandidates: { type: 'boolean' }, mode: { type: 'string', enum: ['interactive', 'form', 'aria'] },
     query: optionalText, role: optionalText, offset: { type: 'number' }, savePath: optionalText, snapshotId: optionalText, summaryOnly: { type: 'boolean' },
+    depth: { type: 'number' }, includeBoxes: { type: 'boolean' },
   }, args => browser.snapshot(args))
   register('browser_viewport', 'Get or set the browser viewport size (width and height in pixels) at runtime without restarting the browser. Apply to a specific page or across all managed pages for responsive layout testing.', {
     action: { type: 'string', enum: ['get', 'set'] }, pageId: optionalText, width: { type: 'number' }, height: { type: 'number' },
   }, args => browser.viewport(args))
-  register('browser_act', 'Act on one previously observed page or iframe element ref. The ref retains its frame; the host rejects missing, stale, hidden, changed, or ambiguous targets.', {
-    pageId: text, ref: text, action: { type: 'string', enum: ['click', 'fill', 'select', 'press'], required: true },
-    value: optionalText, expectedText: optionalText, expectedUrl: optionalText,
-  }, args => browser.act(args.pageId, args.ref, args.action, args.value, args.expectedText, args.expectedUrl))
+  register('browser_act', 'Act on one previously observed page or iframe element ref (supports short refs from interactive/form/aria snapshots). Returns a compact ARIA delta of page changes by default to avoid an extra snapshot round-trip. Actions: click, fill, select, press, check, uncheck, upload.', {
+    pageId: text, ref: text, action: { type: 'string', enum: ['click', 'fill', 'select', 'press', 'check', 'uncheck', 'upload'], required: true },
+    value: optionalText, files: { type: 'array', items: { type: 'string' } },
+    expectedText: optionalText, expectedUrl: optionalText, includeDelta: { type: 'boolean' },
+  }, args => browser.act(args))
+  register('browser_act_batch', 'Execute multiple browser_act steps sequentially in one round-trip (up to 30 steps). Stops on error, dialog, or navigation by default and returns one final ARIA delta.', {
+    pageId: optionalText,
+    steps: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        properties: {
+          ref: text,
+          action: { type: 'string', enum: ['click', 'fill', 'select', 'press', 'check', 'uncheck', 'upload'], required: true },
+          value: optionalText,
+          files: { type: 'array', items: { type: 'string' } },
+          expectedText: optionalText,
+          expectedUrl: optionalText,
+        },
+        additionalProperties: false,
+      },
+    },
+    stopOnError: { type: 'boolean' },
+    includeDelta: { type: 'boolean' },
+  }, args => browser.actBatch(args))
+  register('browser_console', 'Inspect or clear browser console messages and uncaught pageerror exceptions captured for a managed page. Useful for debugging frontend issues.', {
+    pageId: optionalText,
+    action: { type: 'string', enum: ['list', 'clear'] },
+    level: { type: 'string', enum: ['all', 'error', 'pageerror', 'warning', 'info', 'log', 'debug'] },
+    limit: { type: 'number' },
+    textContains: optionalText,
+  }, args => browser.console(args.pageId, args.action, args.level, args.limit, args.textContains))
   register('browser_wait', 'Wait for visible text, URL pattern, network idle state, or a specific API response across the page or selected frame.', {
     pageId: text, frameId: optionalText, text: optionalText, url: optionalText,
     networkIdle: { type: 'boolean' }, networkUrl: optionalText,

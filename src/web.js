@@ -7,6 +7,8 @@ const settingsSchema = Schema.object({
   timeoutMs: Schema.number().required(),
   width: Schema.number().required(),
   height: Schema.number().required(),
+  connectionMode: Schema.union(['launch', 'cdp']),
+  cdpEndpoint: Schema.string(),
   ignoreHTTPSErrors: Schema.boolean(),
   exposeAuthFields: Schema.boolean(),
   trustedOrigins: Schema.array(Schema.string()),
@@ -26,6 +28,16 @@ export function createWebHandler(settings, browser, runbooks) {
       signal?.throwIfAborted()
       if (endpoint === 'status') { const value = await statusValue(false); signal?.throwIfAborted(); return { ok: true, value } }
       if (endpoint === 'probe') { const value = await statusValue(true); signal?.throwIfAborted(); return { ok: true, value } }
+      if (endpoint === 'launch-cdp') {
+        const port = payload?.port ?? 9222
+        const launched = await browser.launchDebugBrowser(port)
+        signal?.throwIfAborted()
+        const current = await settings.read()
+        const updated = validateSettings({ ...current, connectionMode: 'cdp', cdpEndpoint: launched.endpoint })
+        await settings.write(updated)
+        await browser.dispose()
+        return { ok: true, value: { ...(await statusValue(true)), launched } }
+      }
       if (endpoint === 'viewport') {
         const value = await browser.viewport(payload)
         signal?.throwIfAborted()
@@ -39,6 +51,8 @@ export function createWebHandler(settings, browser, runbooks) {
         const requiresRestart = oldSettings.browser !== validated.browser
           || oldSettings.headless !== validated.headless
           || oldSettings.ignoreHTTPSErrors !== validated.ignoreHTTPSErrors
+          || oldSettings.connectionMode !== validated.connectionMode
+          || oldSettings.cdpEndpoint !== validated.cdpEndpoint
         if (typeof browser.setViewport === 'function' && browser.context && !requiresRestart) {
           if (oldSettings.width !== validated.width || oldSettings.height !== validated.height) {
             await browser.setViewport(validated.width, validated.height)

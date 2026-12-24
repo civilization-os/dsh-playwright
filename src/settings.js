@@ -9,6 +9,8 @@ export const defaults = Object.freeze({
   timeoutMs: 10000,
   width: 1280,
   height: 800,
+  connectionMode: 'launch',
+  cdpEndpoint: '',
   ignoreHTTPSErrors: false,
   exposeAuthFields: false,
   trustedOrigins: [],
@@ -70,12 +72,25 @@ export function validateSettings(value) {
   if (value.visionApiKey !== undefined && typeof value.visionApiKey !== 'string') throw new Error('Invalid visionApiKey setting.')
   if (value.visionModel !== undefined && typeof value.visionModel !== 'string') throw new Error('Invalid visionModel setting.')
   if (value.visualHighlight !== undefined && typeof value.visualHighlight !== 'boolean') throw new Error('Invalid visualHighlight setting.')
+  const connectionMode = value.connectionMode ?? 'launch'
+  if (!['launch', 'cdp'].includes(connectionMode)) throw new Error('Invalid connectionMode setting.')
+  if (value.cdpEndpoint !== undefined && typeof value.cdpEndpoint !== 'string') throw new Error('Invalid cdpEndpoint setting.')
+  const cdpEndpoint = typeof value.cdpEndpoint === 'string' ? value.cdpEndpoint.trim() : ''
+  if (cdpEndpoint) {
+    let parsedCdpUrl
+    try { parsedCdpUrl = new URL(cdpEndpoint) } catch { throw new Error('Invalid cdpEndpoint URL.') }
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsedCdpUrl.protocol) || parsedCdpUrl.username || parsedCdpUrl.password) {
+      throw new Error('cdpEndpoint must use http(s) or ws(s) without embedded credentials.')
+    }
+  }
   return {
     browser: value.browser,
     headless: value.headless,
     timeoutMs: value.timeoutMs,
     width: value.width,
     height: value.height,
+    connectionMode,
+    cdpEndpoint,
     ignoreHTTPSErrors: Boolean(value.ignoreHTTPSErrors),
     exposeAuthFields: Boolean(value.exposeAuthFields),
     trustedOrigins,

@@ -1,3 +1,4 @@
+/** Minimal, refined Playwright settings & runbook panel aligned with dsh-skill-mcp. */
 import { useDeferredValue, useEffect, useRef, useState } from 'react'
 import { BrowserController } from './controller.js'
 import { zh, en } from './locales.js'
@@ -5,16 +6,22 @@ import css from './styles.css'
 
 export const inject = ['slots', 'locale', 'connection']
 const namespace = 'settings.playwright-browser'
+const pollIntervalMs = 3000
 
 export function apply(ctx) {
   const controller = new BrowserController((endpoint, args, signal) => ctx.connection.rpc.call('/playwright-browser', endpoint, args, signal))
   ctx.effect(() => ctx.locale.register(namespace, { zh, en }))
   ctx.effect(() => () => controller.dispose())
-  ctx.effect(() => { const style = document.createElement('style'); style.textContent = css; document.head.append(style); return () => style.remove() })
+  ctx.effect(() => {
+    const style = document.createElement('style')
+    style.textContent = css
+    document.head.append(style)
+    return () => style.remove()
+  })
   ctx.on('connection/reset', () => { void controller.request('status') })
   const t = ctx.locale.bind(namespace)
   const PANEL_ID = 'playwright-browser'
-  const face = () => ({ hooks: { browser: controller }, request: (endpoint, args) => controller.request(endpoint, args) })
+  const face = () => ({ hooks: { browser: controller }, request: (endpoint, args, options) => controller.request(endpoint, args, options) })
 
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: PANEL_ID, locale: namespace,
@@ -27,73 +34,619 @@ export function apply(ctx) {
   }, PlaywrightIcon))
 }
 
-function BrowserSettings({ t, useBrowser, request }) {
-  const state = useBrowser(value => value)
-  const [draft, setDraft] = useState(state.configured)
-  const dirty = useRef(false)
-  const edit = patch => { dirty.current = true; setDraft(value => ({ ...value, ...patch })) }
-  const save = async () => { if (await request('save', draft)) dirty.current = false }
-  useEffect(() => { if (!dirty.current) setDraft(state.configured) }, [state.configured])
-  useEffect(() => { void request('status'); const timer = setInterval(() => { void request('status') }, 3000); return () => clearInterval(timer) }, [request])
-  const found = id => state.browsers.some(item => item.id === id)
-  const browserPath = id => state.browsers.find(item => item.id === id)?.path
-  return <section className="dsh-pw"><header><div><h2>{t('title')}</h2><p>{t('intro')}</p></div><button type="button" disabled={state.saving} onClick={() => request('probe')}>{t(state.saving ? 'probing' : 'probe')}</button></header>
-    {state.error && <p className="dsh-pw-error" role="alert">{t('failed')}</p>}
-    <section className="dsh-pw-card"><header><h3>{t('browser')}</h3></header><div className="dsh-pw-form">
-      <label>{t('browser')}<select value={draft.browser} onChange={event => edit({ browser: event.target.value })}><option value="auto">{t('auto')}</option><option value="chrome">{t('chrome')}</option><option value="msedge">{t('msedge')}</option></select></label>
-      <label>{t('mode')}<span className="dsh-pw-mode"><button type="button" aria-pressed={!draft.headless} onClick={() => edit({ headless: false })}>{t('headed')}</button><button type="button" aria-pressed={draft.headless} onClick={() => edit({ headless: true })}>{t('headless')}</button></span></label>
-      <label>{t('timeout')}<input type="number" min="1000" max="120000" value={draft.timeoutMs} onChange={event => edit({ timeoutMs: Number(event.target.value) })} /></label>
-      <label>{t('viewport')}<span className="dsh-pw-mode"><input aria-label="width" type="number" value={draft.width} onChange={event => edit({ width: Number(event.target.value) })} /><input aria-label="height" type="number" value={draft.height} onChange={event => edit({ height: Number(event.target.value) })} /></span></label>
-      <div className="dsh-pw-actions"><button type="button" disabled={state.saving} onClick={save}>{t(state.saving ? 'saving' : 'save')}</button></div>
-    </div></section>
-    <section className="dsh-pw-card"><header><div><h3>{t('trustedSettings')}</h3><p className="dsh-pw-card-desc">{t('trustedSettingsIntro')}</p></div></header><div className="dsh-pw-form">
-      <label><span><strong>{t('ignoreHTTPSErrors')}</strong><br /><small className="dsh-pw-field-desc">{t('ignoreHTTPSErrorsDesc')}</small></span><span className="dsh-pw-mode"><button type="button" aria-pressed={!draft.ignoreHTTPSErrors} onClick={() => edit({ ignoreHTTPSErrors: false })}>{t('disabled')}</button><button type="button" aria-pressed={draft.ignoreHTTPSErrors} onClick={() => edit({ ignoreHTTPSErrors: true })}>{t('enabled')}</button></span></label>
-      <label><span><strong>{t('exposeAuthFields')}</strong><br /><small className="dsh-pw-field-desc">{t('exposeAuthFieldsDesc')}</small></span><span className="dsh-pw-mode"><button type="button" aria-pressed={!draft.exposeAuthFields} onClick={() => edit({ exposeAuthFields: false })}>{t('disabled')}</button><button type="button" aria-pressed={draft.exposeAuthFields} onClick={() => edit({ exposeAuthFields: true })}>{t('enabled')}</button></span></label>
-      {draft.exposeAuthFields && <p className="dsh-pw-warning" role="alert">{t('exposeAuthFieldsWarning')}</p>}
-      <label className="dsh-pw-wide"><span><strong>{t('trustedOrigins')}</strong><br /><small className="dsh-pw-field-desc">{t('trustedOriginsDesc')}</small></span><textarea rows={3} value={(draft.trustedOrigins || []).join('\n')} placeholder={t('trustedOriginsPlaceholder')} onChange={event => edit({ trustedOrigins: event.target.value.split('\n') })} /></label>
-      <div className="dsh-pw-actions"><button type="button" disabled={state.saving} onClick={save}>{t(state.saving ? 'saving' : 'save')}</button></div>
-    </div></section>
-    <section className="dsh-pw-card"><header><div><h3>{t('visionSettings')}</h3><p className="dsh-pw-card-desc">{t('visionSettingsIntro')}</p></div></header><div className="dsh-pw-form">
-      <label className="dsh-pw-wide"><span><strong>{t('visualHighlight')}</strong><br /><small className="dsh-pw-field-desc">{t('visualHighlightDesc')}</small></span><span className="dsh-pw-mode"><button type="button" aria-pressed={draft.visualHighlight !== false} onClick={() => edit({ visualHighlight: true })}>{t('enabled')}</button><button type="button" aria-pressed={draft.visualHighlight === false} onClick={() => edit({ visualHighlight: false })}>{t('disabled')}</button></span></label>
-      <label>{t('visionBaseUrl')}<input type="url" value={draft.visionBaseUrl || ''} placeholder={t('visionBaseUrlPlaceholder')} onChange={event => edit({ visionBaseUrl: event.target.value })} /></label>
-      <label>{t('visionModel')}<input type="text" value={draft.visionModel || ''} placeholder={t('visionModelPlaceholder')} onChange={event => edit({ visionModel: event.target.value })} /></label>
-      <label className="dsh-pw-wide">{t('visionApiKey')}<input type="password" autoComplete="off" value={draft.visionApiKey || ''} placeholder={t('visionApiKeyPlaceholder')} onChange={event => edit({ visionApiKey: event.target.value })} /></label>
-      <div className="dsh-pw-actions"><button type="button" disabled={state.saving} onClick={save}>{t(state.saving ? 'saving' : 'save')}</button></div>
-    </div></section>
-    <section className="dsh-pw-card"><header><h3>{t('checks')}</h3></header><div className="dsh-pw-checks">
-      <Check label={t('chrome')} ok={found('chrome')} value={browserPath('chrome') || t('missing')} />
-      <Check label={t('msedge')} ok={found('msedge')} value={browserPath('msedge') || t('missing')} />
-      <Check label={t('selected')} ok={Boolean(state.selected)} value={state.selected ? t(state.selected) : t('missing')} />
-      <Check label={t('checks')} ok={state.launch === 'available'} value={t(`launch_${state.launch}`)} />
-      <Check label={t('tools')} ok value={t('toolsReady')} />
-      <Check label={t('activePages')} ok value={String(state.activePages)} />
-    </div><p className="dsh-pw-note">{t('profile')}</p></section>
-    <RunbookWorkbench state={state} request={request} t={t} />
-  </section>
+/* ── Minimal SVG Icon Set (1.5px stroke, currentColor) ─────────────────────── */
+
+const IconProps = { viewBox: '0 0 16 16', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }
+
+const Icons = {
+  search: () => <svg {...IconProps}><circle cx="7" cy="7" r="4.5" /><path d="m10.5 10.5 3 3" /></svg>,
+  refresh: ({ spinning = false } = {}) => <svg {...IconProps} className={spinning ? 'dsh-pw-spin' : undefined}><path d="M13 8a5 5 0 1 1-1.35-3.42" /><path d="M13 2.75V5.5h-2.75" /></svg>,
+  chevron: () => <svg {...IconProps} width={13} height={13} className="dsh-pw-chevron"><path d="m6 4 4 4-4 4" /></svg>,
+  check: () => <svg {...IconProps}><path d="m3.5 8.5 3 3 6-6.5" /></svg>,
+  x: () => <svg {...IconProps}><path d="m4.25 4.25 7.5 7.5M11.75 4.25l-7.5 7.5" /></svg>,
+  alert: () => <svg {...IconProps} width={15} height={15}><path d="M8 2.25 14 13H2L8 2.25Z" /><path d="M8 6.5v3M8 11.2h.01" /></svg>,
+  eye: () => <svg {...IconProps}><path d="M1.75 8S4 3.75 8 3.75 14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8Z" /><circle cx="8" cy="8" r="1.75" /></svg>,
+  eyeOff: () => <svg {...IconProps}><path d="M2.25 2.25l11.5 11.5M6.6 6.66A2 2 0 0 0 9.34 9.4M4.1 4.82C2.65 6 1.75 8 1.75 8s2.25 4.25 6.25 4.25c1.1 0 2.08-.29 2.93-.75M11.7 10.6c1.58-1.1 2.55-2.6 2.55-2.6S12 3.75 8 3.75c-.55 0-1.08.08-1.57.22" /></svg>,
+  shield: () => <svg {...IconProps}><path d="M8 1.9 13 3.75V7.9c0 3.05-2.08 5.28-5 6.2-2.92-.92-5-3.15-5-6.2V3.75L8 1.9Z" /></svg>,
+  sparkles: () => <svg {...IconProps}><path d="M8 2.25 9.25 6l3.75 1.25L9.25 8.5 8 12.25 6.75 8.5 3 7.25 6.75 6 8 2.25Z" /><path d="M12.5 10.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5.5-1.5Z" strokeWidth="1.2" /></svg>,
+  browser: () => <svg {...IconProps}><rect x="2" y="2.75" width="12" height="10.5" rx="2" /><path d="M2 5.75h12" /><path d="M4.5 4.25h.01M6.75 4.25h.01" strokeWidth="1.8" /></svg>,
+  book: () => <svg {...IconProps}><path d="M3 2.75h7.25A2 2 0 0 1 12.25 4.75v8.5H4.75A1.75 1.75 0 0 1 3 11.5v-8.75Z" /><path d="M3 11.5h9.25" /></svg>,
+  copy: () => <svg {...IconProps}><rect x="5.5" y="5.5" width="7.75" height="7.75" rx="1.25" /><path d="M10.5 5.5V4A1.25 1.25 0 0 0 9.25 2.75H4A1.25 1.25 0 0 0 2.75 4v5.25A1.25 1.25 0 0 0 4 10.5h1.5" /></svg>,
+  trash: () => <svg {...IconProps}><path d="M3 4.5h10M6 4.5V3.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75V4.5m1.75 0-.55 8a1.25 1.25 0 0 1-1.25 1.15H6.05A1.25 1.25 0 0 1 4.8 12.5l-.55-8" /></svg>,
+  edit: () => <svg {...IconProps}><path d="M11.3 2.7a1.3 1.3 0 0 1 1.85 1.85L5.8 11.9l-2.6.65.65-2.6 7.45-7.25Z" /></svg>,
 }
 
-function RunbookWorkbench({ state, request, t }) {
-  const [query, setQuery] = useState(''); const deferredQuery = useDeferredValue(query)
-  const [filter, setFilter] = useState('all'); const [openId, setOpenId] = useState(''); const [editing, setEditing] = useState(false); const [deleteId, setDeleteId] = useState('')
-  const needle = deferredQuery.trim().toLocaleLowerCase()
-  const visible = state.runbooks.filter(item => (filter === 'all' || filter === 'active' && item.activeId || filter === 'draft' && item.activeId !== item.id)
-    && (!needle || `${item.name} ${item.task} ${item.origin}${item.path}`.toLocaleLowerCase().includes(needle)))
-  const open = async id => { setOpenId(id); setEditing(false); if (!await request('runbook-detail', { id })) setOpenId('') }
-  const close = () => { setOpenId(''); setEditing(false) }
-  const toggle = (event, item) => { event?.stopPropagation(); const activeLatest = item.activeId === item.id; void request('runbook-enable', { id: activeLatest ? item.activeId : item.id, enabled: !activeLatest }) }
-  return <section className="dsh-pw-card dsh-pw-library"><header><div><h3>{t('runbooks')}</h3><p>{t('runbooksIntro')}</p></div><span className="dsh-pw-count">{state.runbooks.length}</span></header>
-    <div className="dsh-pw-library-tools"><label className="dsh-pw-search"><span className="dsh-pw-sr">{t('searchRunbooks')}</span><input value={query} onChange={event => setQuery(event.target.value)} placeholder={t('searchRunbooks')} /></label>
-      <div className="dsh-pw-filter" aria-label={t('filterRunbooks')}>{['all', 'active', 'draft'].map(value => <button type="button" key={value} aria-pressed={filter === value} onClick={() => setFilter(value)}>{t(`filter_${value}`)}</button>)}</div>
+export function PlaywrightIcon({ size = 16 }) {
+  return <svg viewBox="0 0 16 16" width={size} height={size} fill="none" aria-hidden="true" className="dsh-pw-nav-icon">
+    <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.35" />
+    <path d="M1.75 6h12.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="4.25" cy="4.25" r="0.75" fill="currentColor" />
+    <circle cx="6.75" cy="4.25" r="0.75" fill="currentColor" />
+    <path d="M5.5 9.5l2 2 3.5-3.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+}
+
+/* ── Shared Primitives ─────────────────────────────────────────────────────── */
+
+function ToggleSwitch({ checked, disabled, label, onChange }) {
+  return <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    aria-label={label}
+    disabled={disabled}
+    className={`dsh-pw-switch${checked ? ' is-on' : ''}`}
+    onClick={onChange}
+  >
+    <span className="dsh-pw-switch-thumb" aria-hidden="true" />
+  </button>
+}
+
+function CopyButton({ value, t }) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef()
+  useEffect(() => () => window.clearTimeout(timerRef.current), [])
+  const onCopy = async event => {
+    event.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(true)
+      window.clearTimeout(timerRef.current)
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600)
+    } catch {}
+  }
+  return <button type="button" className={`dsh-pw-icon-btn${copied ? ' is-copied' : ''}`} title={t(copied ? 'copied' : 'copy')} aria-label={t(copied ? 'copied' : 'copy')} onClick={onCopy}>
+    {copied ? <Icons.check /> : <Icons.copy />}
+  </button>
+}
+
+function ToastBar({ state, t }) {
+  const [showSaved, setShowSaved] = useState(false)
+  useEffect(() => {
+    if (!state.saved) { setShowSaved(false); return }
+    setShowSaved(true)
+    const timer = window.setTimeout(() => setShowSaved(false), 2400)
+    return () => window.clearTimeout(timer)
+  }, [state.saved])
+  if (state.error) {
+    return <div className="dsh-pw-toast is-error" role="alert"><Icons.alert /><span>{t('failed')}</span></div>
+  }
+  if (showSaved) {
+    return <div className="dsh-pw-toast is-success" role="status"><Icons.check /><span>{t('saved')}</span></div>
+  }
+  return null
+}
+
+/* ── Root Page Shell ───────────────────────────────────────────────────────── */
+
+export function PlaywrightPage({ t, useBrowser, request }) {
+  const state = useBrowser(value => value)
+  const [activeTab, setActiveTab] = useState('settings')
+  const [draft, setDraft] = useState(state.configured)
+  const [dirty, setDirty] = useState(false)
+  const [showApiKey, setShowApiKey] = useState(false)
+  const [pathsOpen, setPathsOpen] = useState(false)
+  const tabRefs = useRef([])
+  const dirtyRef = useRef(false)
+
+  useEffect(() => {
+    dirtyRef.current = dirty
+  }, [dirty])
+
+  useEffect(() => {
+    if (!dirtyRef.current) setDraft(state.configured)
+  }, [state.configured])
+
+  useEffect(() => {
+    void request('status')
+    let timer
+    const poll = () => {
+      if (document.visibilityState === 'visible') void request('status', {}, { silent: true })
+      timer = window.setTimeout(poll, pollIntervalMs)
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void request('status', {}, { silent: true })
+    }
+    timer = window.setTimeout(poll, pollIntervalMs)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [request])
+
+  const edit = patch => {
+    dirtyRef.current = true
+    setDirty(true)
+    setDraft(current => ({ ...current, ...patch }))
+  }
+
+  const discard = () => {
+    dirtyRef.current = false
+    setDirty(false)
+    setDraft(state.configured)
+  }
+
+  const save = async () => {
+    const normalized = {
+      ...draft,
+      trustedOrigins: (draft.trustedOrigins ?? []).map(item => item.trim()).filter(Boolean),
+    }
+    if (await request('save', normalized)) {
+      dirtyRef.current = false
+      setDirty(false)
+    }
+  }
+
+  const tabs = [
+    { id: 'settings', label: t('tabSettings') },
+    { id: 'runbooks', label: t('tabRunbooks'), count: state.runbooks.length },
+  ]
+
+  const onTabKeyDown = (event, index) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+    event.preventDefault()
+    const next = (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+    setActiveTab(tabs[next].id)
+    tabRefs.current[next]?.focus()
+  }
+
+  const found = id => state.browsers.some(item => item.id === id)
+  const browserPath = id => state.browsers.find(item => item.id === id)?.path
+  const launchTone = state.launch === 'available' ? 'success' : state.launch === 'failed' || state.launch === 'missing' ? 'error' : 'neutral'
+  const probing = state.saving && state.lastAction === 'probe'
+  const launchingCdp = state.saving && state.lastAction === 'launch-cdp'
+  const launchDebugBrowser = async () => {
+    let port = 9222
+    try {
+      const raw = (draft.cdpEndpoint || '').trim()
+      if (raw) {
+        const parsed = new URL(raw)
+        if (parsed.port) port = Number(parsed.port)
+      }
+    } catch {}
+    if (await request('launch-cdp', { port })) {
+      dirtyRef.current = false
+      setDirty(false)
+    }
+  }
+
+  const isCdp = (draft.connectionMode || 'launch') === 'cdp'
+  const driverLabel = state.selected === 'cdp' ? t('cdpLabel') : state.selected === 'chrome' ? 'Chrome' : state.selected === 'msedge' ? 'Edge' : t('missing')
+  const driverTone = state.selected ? (state.selected === 'cdp' && !state.cdpConnected && state.launch !== 'available' ? 'warn' : 'success') : 'neutral'
+
+  return <div className="dsh-pw-page">
+    <div className="dsh-pw-shell">
+      <header className="dsh-pw-topbar">
+        <div className="dsh-pw-brand">
+          <div className="dsh-pw-title-row">
+            <h1 className="dsh-pw-page-title">{t('title')}</h1>
+            <ToastBar state={state} t={t} />
+            {dirty && !state.saving && <span className="dsh-pw-dirty-pill"><span className="dsh-pw-dot dot-warn" aria-hidden="true" />{t('unsaved')}</span>}
+          </div>
+          <p className="dsh-pw-page-intro">{t('intro')}</p>
+        </div>
+        <div className="dsh-pw-segmented" role="tablist" aria-label={t('title')}>
+          {tabs.map((tab, index) => <button
+            key={tab.id}
+            ref={el => { tabRefs.current[index] = el }}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            tabIndex={activeTab === tab.id ? 0 : -1}
+            className={activeTab === tab.id ? 'is-active' : undefined}
+            onClick={() => setActiveTab(tab.id)}
+            onKeyDown={event => onTabKeyDown(event, index)}
+          >
+            <span>{tab.label}</span>
+            {typeof tab.count === 'number' && <span className="dsh-pw-tab-count">{tab.count}</span>}
+          </button>)}
+        </div>
+      </header>
+
+      <div className="dsh-pw-actionbar">
+        <p className="dsh-pw-actionbar-hint">
+          {t(activeTab === 'settings' ? (isCdp ? 'cdpProfile' : 'profile') : 'runbooksIntro')}
+        </p>
+        <div className="dsh-pw-actionbar-btns">
+          <button
+            type="button"
+            className="dsh-pw-btn"
+            disabled={state.saving}
+            onClick={() => void request('probe')}
+          >
+            <Icons.refresh spinning={probing} />
+            <span>{t(probing ? 'probing' : 'probe')}</span>
+          </button>
+          {activeTab === 'settings' && <>
+            {dirty && <button type="button" className="dsh-pw-btn" disabled={state.saving} onClick={discard}>{t('resetDraft')}</button>}
+            <button type="button" className="dsh-pw-btn dsh-pw-btn-primary" disabled={state.saving || !dirty} onClick={() => void save()}>
+              {t(state.saving && state.lastAction === 'save' ? 'saving' : 'save')}
+            </button>
+          </>}
+        </div>
+      </div>
+
+      <main className="dsh-pw-main">
+        {activeTab === 'settings' ? <section className="dsh-pw-stack">
+          {/* Compact Runtime KPI Strip */}
+          <div className="dsh-pw-stats">
+            <div className="dsh-pw-stat">
+              <span className="dsh-pw-stat-top">
+                <span className={`dsh-pw-dot dot-${driverTone}`} aria-hidden="true" />
+                <span>{t('selected')}</span>
+              </span>
+              <strong>{driverLabel}</strong>
+            </div>
+            <div className="dsh-pw-stat">
+              <span className="dsh-pw-stat-top">
+                <span className={`dsh-pw-dot dot-${launchTone}`} aria-hidden="true" />
+                <span>{t('checks')}</span>
+              </span>
+              <strong className={launchTone === 'error' ? 'is-error' : undefined}>{t(`launch_${state.launch}`)}</strong>
+            </div>
+            <div className="dsh-pw-stat">
+              <span className="dsh-pw-stat-top"><span>{t('activePages')}</span></span>
+              <strong className="is-num">{state.activePages}</strong>
+            </div>
+          </div>
+
+          {/* Card 1: Browser & Runtime */}
+          <section className="dsh-pw-surface">
+            <header className="dsh-pw-surface-head">
+              <div className="dsh-pw-head-copy">
+                <h3><Icons.browser /><span>{t('browserSection')}</span></h3>
+                <p>{t('browserSectionIntro')}</p>
+              </div>
+              <button type="button" className="dsh-pw-disclosure-btn" aria-expanded={pathsOpen} onClick={() => setPathsOpen(prev => !prev)}>
+                <span>{t('detectedPaths')}</span>
+                <Icons.chevron />
+              </button>
+            </header>
+
+            {pathsOpen && <div className="dsh-pw-paths">
+              <div className="dsh-pw-path-row">
+                <span className={`dsh-pw-dot dot-${found('chrome') ? 'success' : 'neutral'}`} aria-hidden="true" />
+                <strong>{t('chrome')}</strong>
+                <code title={browserPath('chrome') || t('missing')}>{browserPath('chrome') || t('missing')}</code>
+                {browserPath('chrome') && <CopyButton value={browserPath('chrome')} t={t} />}
+              </div>
+              <div className="dsh-pw-path-row">
+                <span className={`dsh-pw-dot dot-${found('msedge') ? 'success' : 'neutral'}`} aria-hidden="true" />
+                <strong>{t('msedge')}</strong>
+                <code title={browserPath('msedge') || t('missing')}>{browserPath('msedge') || t('missing')}</code>
+                {browserPath('msedge') && <CopyButton value={browserPath('msedge')} t={t} />}
+              </div>
+            </div>}
+
+            <div className="dsh-pw-grid">
+              <div className="dsh-pw-field is-wide">
+                <span className="dsh-pw-label-text">{t('connectionMode')}</span>
+                <div className="dsh-pw-seg-control" role="radiogroup" aria-label={t('connectionMode')}>
+                  <button type="button" role="radio" aria-checked={!isCdp} className={!isCdp ? 'is-active' : undefined} onClick={() => edit({ connectionMode: 'launch' })}>{t('connectionLaunch')}</button>
+                  <button type="button" role="radio" aria-checked={isCdp} className={isCdp ? 'is-active' : undefined} onClick={() => edit({ connectionMode: 'cdp' })}>{t('connectionCdp')}</button>
+                </div>
+              </div>
+
+              {isCdp ? <>
+                <label className="dsh-pw-field">
+                  <span>{t('cdpEndpoint')}</span>
+                  <input type="text" className="is-mono" value={draft.cdpEndpoint || ''} placeholder={t('cdpEndpointPlaceholder')} onChange={event => edit({ cdpEndpoint: event.target.value })} />
+                </label>
+
+                <label className="dsh-pw-field">
+                  <span>{t('timeout')}</span>
+                  <input type="number" min="1000" max="120000" step="500" className="is-mono" value={draft.timeoutMs} onChange={event => edit({ timeoutMs: Number(event.target.value) })} />
+                </label>
+
+                <div className="dsh-pw-cdp-hint is-wide">
+                  <div className="dsh-pw-cdp-hint-top">
+                    <span>{t('cdpHintTitle')}</span>
+                    <div className="dsh-pw-cdp-hint-actions">
+                      <button
+                        type="button"
+                        className="dsh-pw-btn dsh-pw-btn-primary dsh-pw-btn-sm"
+                        disabled={state.saving}
+                        onClick={() => void launchDebugBrowser()}
+                      >
+                        <Icons.browser />
+                        <span>{t(launchingCdp ? 'launchingDebugBrowser' : 'launchDebugBrowser')}</span>
+                      </button>
+                      <CopyButton value={t('cdpCommandWin')} t={t} />
+                    </div>
+                  </div>
+                  <code>{t('cdpCommandWin')}</code>
+                  <p>{t('cdpSafeNote')}</p>
+                </div>
+              </> : <>
+                <label className="dsh-pw-field">
+                  <span>{t('browser')}</span>
+                  <select value={draft.browser} onChange={event => edit({ browser: event.target.value })}>
+                    <option value="auto">{t('auto')}</option>
+                    <option value="chrome">{t('chrome')}</option>
+                    <option value="msedge">{t('msedge')}</option>
+                  </select>
+                </label>
+
+                <div className="dsh-pw-field">
+                  <span className="dsh-pw-label-text">{t('mode')}</span>
+                  <div className="dsh-pw-seg-control" role="radiogroup" aria-label={t('mode')}>
+                    <button type="button" role="radio" aria-checked={!draft.headless} className={!draft.headless ? 'is-active' : undefined} onClick={() => edit({ headless: false })}>{t('headed')}</button>
+                    <button type="button" role="radio" aria-checked={draft.headless} className={draft.headless ? 'is-active' : undefined} onClick={() => edit({ headless: true })}>{t('headless')}</button>
+                  </div>
+                </div>
+
+                <label className="dsh-pw-field">
+                  <span>{t('timeout')}</span>
+                  <input type="number" min="1000" max="120000" step="500" className="is-mono" value={draft.timeoutMs} onChange={event => edit({ timeoutMs: Number(event.target.value) })} />
+                </label>
+
+                <div className="dsh-pw-field">
+                  <span className="dsh-pw-label-text">{t('viewport')}</span>
+                  <div className="dsh-pw-viewport">
+                    <div className="dsh-pw-affix-input">
+                      <span>{t('width')}</span>
+                      <input aria-label="width" type="number" min="320" max="7680" className="is-mono" value={draft.width} onChange={event => edit({ width: Number(event.target.value) })} />
+                    </div>
+                    <span className="dsh-pw-times" aria-hidden="true">×</span>
+                    <div className="dsh-pw-affix-input">
+                      <span>{t('height')}</span>
+                      <input aria-label="height" type="number" min="240" max="4320" className="is-mono" value={draft.height} onChange={event => edit({ height: Number(event.target.value) })} />
+                    </div>
+                  </div>
+                </div>
+              </>}
+            </div>
+          </section>
+
+          {/* Card 2: Trusted Environments */}
+          <section className="dsh-pw-surface">
+            <header className="dsh-pw-surface-head">
+              <div className="dsh-pw-head-copy">
+                <h3><Icons.shield /><span>{t('trustedSettings')}</span></h3>
+                <p>{t('trustedSettingsIntro')}</p>
+              </div>
+            </header>
+
+            <div className="dsh-pw-rows">
+              <div className="dsh-pw-setting-row">
+                <div className="dsh-pw-setting-copy">
+                  <strong>{t('ignoreHTTPSErrors')}</strong>
+                  <p>{t('ignoreHTTPSErrorsDesc')}</p>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(draft.ignoreHTTPSErrors)}
+                  label={t('ignoreHTTPSErrors')}
+                  onChange={() => edit({ ignoreHTTPSErrors: !draft.ignoreHTTPSErrors })}
+                />
+              </div>
+
+              <div className="dsh-pw-setting-row">
+                <div className="dsh-pw-setting-copy">
+                  <strong>{t('exposeAuthFields')}</strong>
+                  <p>{t('exposeAuthFieldsDesc')}</p>
+                </div>
+                <ToggleSwitch
+                  checked={Boolean(draft.exposeAuthFields)}
+                  label={t('exposeAuthFields')}
+                  onChange={() => edit({ exposeAuthFields: !draft.exposeAuthFields })}
+                />
+              </div>
+
+              {draft.exposeAuthFields && <div className="dsh-pw-security-note" role="alert">
+                <Icons.alert /><span>{t('exposeAuthFieldsWarning')}</span>
+              </div>}
+
+              <div className="dsh-pw-setting-block">
+                <label className="dsh-pw-field">
+                  <span>{t('trustedOrigins')}</span>
+                  <small>{t('trustedOriginsDesc')}</small>
+                  <textarea
+                    rows={3}
+                    className="is-mono"
+                    value={(draft.trustedOrigins || []).join('\n')}
+                    placeholder={t('trustedOriginsPlaceholder')}
+                    onChange={event => edit({ trustedOrigins: event.target.value.split('\n') })}
+                  />
+                </label>
+              </div>
+            </div>
+          </section>
+
+          {/* Card 3: Vision Grounding */}
+          <section className="dsh-pw-surface">
+            <header className="dsh-pw-surface-head">
+              <div className="dsh-pw-head-copy">
+                <h3><Icons.sparkles /><span>{t('visionSettings')}</span></h3>
+                <p>{t('visionSettingsIntro')}</p>
+              </div>
+            </header>
+
+            <div className="dsh-pw-rows">
+              <div className="dsh-pw-setting-row">
+                <div className="dsh-pw-setting-copy">
+                  <strong>{t('visualHighlight')}</strong>
+                  <p>{t('visualHighlightDesc')}</p>
+                </div>
+                <ToggleSwitch
+                  checked={draft.visualHighlight !== false}
+                  label={t('visualHighlight')}
+                  onChange={() => edit({ visualHighlight: draft.visualHighlight === false })}
+                />
+              </div>
+
+              <div className="dsh-pw-grid is-nested">
+                <label className="dsh-pw-field">
+                  <span>{t('visionBaseUrl')}</span>
+                  <input type="url" className="is-mono" value={draft.visionBaseUrl || ''} placeholder={t('visionBaseUrlPlaceholder')} onChange={event => edit({ visionBaseUrl: event.target.value })} />
+                </label>
+
+                <label className="dsh-pw-field">
+                  <span>{t('visionModel')}</span>
+                  <input type="text" className="is-mono" value={draft.visionModel || ''} placeholder={t('visionModelPlaceholder')} onChange={event => edit({ visionModel: event.target.value })} />
+                </label>
+
+                <label className="dsh-pw-field is-wide">
+                  <span>{t('visionApiKey')}</span>
+                  <div className="dsh-pw-secret-wrap">
+                    <input
+                      type={showApiKey ? 'text' : 'password'}
+                      autoComplete="off"
+                      className="is-mono"
+                      value={draft.visionApiKey || ''}
+                      placeholder={t('visionApiKeyPlaceholder')}
+                      onChange={event => edit({ visionApiKey: event.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="dsh-pw-icon-btn dsh-pw-secret-btn"
+                      aria-label={t(showApiKey ? 'hideSecret' : 'showSecret')}
+                      title={t(showApiKey ? 'hideSecret' : 'showSecret')}
+                      onClick={() => setShowApiKey(prev => !prev)}
+                    >
+                      {showApiKey ? <Icons.eyeOff /> : <Icons.eye />}
+                    </button>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </section>
+        </section> : <RunbookWorkbench state={state} request={request} t={t} />}
+      </main>
     </div>
-    {!state.runbooks.length ? <p className="dsh-pw-empty">{t('runbooksEmpty')}</p> : !visible.length ? <p className="dsh-pw-empty">{t('runbooksNoMatch')}</p> : <div className="dsh-pw-runbook-grid">{visible.map(item => <article className="dsh-pw-runbook" key={item.id}>
-      <div className="dsh-pw-runbook-top"><span className={`dsh-pw-badge ${item.activeId ? 'is-active' : ''}`}>{item.activeId === item.id ? t('active') : item.activeId ? `${t('active')} v${item.activeVersion}` : t('draft')}</span><span>{item.origin}{item.path}</span></div>
-      <button type="button" className="dsh-pw-runbook-title" onClick={() => open(item.id)}>{item.name}</button><p className="dsh-pw-runbook-task">{item.task}</p>{item.instructionsPreview ? <p className="dsh-pw-runbook-instructions">{item.instructionsPreview}</p> : null}
-      <div className="dsh-pw-runbook-meta"><span>{t('version')} {item.version}{item.versionCount > 1 ? ` / ${item.versionCount}` : ''}</span><span>{item.stepCount} {t('steps')}</span><span>{item.successCount}✓ · {item.failureCount}×</span></div>
-      <div className="dsh-pw-runbook-actions"><button type="button" onClick={event => toggle(event, item)}>{t(item.activeId === item.id ? 'disable' : 'enableVersion')}</button><button type="button" onClick={event => { event.stopPropagation(); setDeleteId(item.id) }}>{t('delete')}</button></div>
-    </article>)}</div>}
-    <p className="dsh-pw-note">{t('runbooksNote')}</p>
-    {openId && state.selectedRunbook?.id === openId ? <RunbookDetail item={state.selectedRunbook} versions={state.runbookVersions ?? []} busy={state.saving} editing={editing} setEditing={setEditing} request={request} onOpen={open} onClose={close} onDelete={setDeleteId} t={t} /> : null}
-    {deleteId ? <ConfirmDialog title={t('deleteRunbook')} body={t('deleteRunbookHint')} busy={state.saving} onCancel={() => setDeleteId('')} onConfirm={async () => { if (await request('runbook-delete', { id: deleteId })) { if (openId === deleteId) close(); setDeleteId('') } }} t={t} /> : null}
+  </div>
+}
+
+/* ── Runbooks View ─────────────────────────────────────────────────────────── */
+
+function RunbookWorkbench({ state, request, t }) {
+  const [query, setQuery] = useState('')
+  const deferredQuery = useDeferredValue(query)
+  const [filter, setFilter] = useState('all')
+  const [openId, setOpenId] = useState('')
+  const [editing, setEditing] = useState(false)
+  const [deleteId, setDeleteId] = useState('')
+
+  const needle = deferredQuery.trim().toLocaleLowerCase()
+  const visible = state.runbooks.filter(item =>
+    (filter === 'all' || (filter === 'active' && item.activeId) || (filter === 'draft' && item.activeId !== item.id))
+    && (!needle || `${item.name} ${item.task} ${item.origin}${item.path}`.toLocaleLowerCase().includes(needle))
+  )
+
+  const open = async id => {
+    setOpenId(id)
+    setEditing(false)
+    if (!await request('runbook-detail', { id })) setOpenId('')
+  }
+  const close = () => { setOpenId(''); setEditing(false) }
+  const toggle = (event, item) => {
+    event?.stopPropagation()
+    const activeLatest = item.activeId === item.id
+    void request('runbook-enable', { id: activeLatest ? item.activeId : item.id, enabled: !activeLatest })
+  }
+
+  return <section className="dsh-pw-stack">
+    {state.runbooks.length > 0 && <div className="dsh-pw-filterbar">
+      <div className="dsh-pw-search">
+        <Icons.search />
+        <input
+          type="search"
+          aria-label={t('searchRunbooks')}
+          value={query}
+          onChange={event => setQuery(event.target.value)}
+          placeholder={t('searchRunbooks')}
+        />
+        {query && <button type="button" className="dsh-pw-search-clear" aria-label={t('clearSearch')} onClick={() => setQuery('')}><Icons.x /></button>}
+      </div>
+      <div className="dsh-pw-seg-control dsh-pw-filter-seg" role="group" aria-label={t('filterRunbooks')}>
+        {['all', 'active', 'draft'].map(value => <button
+          type="button"
+          key={value}
+          aria-pressed={filter === value}
+          className={filter === value ? 'is-active' : undefined}
+          onClick={() => setFilter(value)}
+        >{t(`filter_${value}`)}</button>)}
+      </div>
+    </div>}
+
+    {!state.runbooks.length ? <section className="dsh-pw-surface dsh-pw-empty">
+      <div className="dsh-pw-empty-icon"><Icons.book /></div>
+      <strong>{t('runbooksEmpty')}</strong>
+      <p>{t('runbooksEmptyHint')}</p>
+    </section> : !visible.length ? <section className="dsh-pw-surface dsh-pw-empty">
+      <div className="dsh-pw-empty-icon"><Icons.search /></div>
+      <strong>{t('runbooksNoMatch')}</strong>
+      <p>{t('runbooksNoMatchHint')}</p>
+    </section> : <div className="dsh-pw-runbook-grid">
+      {visible.map(item => {
+        const isLatestActive = item.activeId === item.id
+        const hasActive = Boolean(item.activeId)
+        return <article className="dsh-pw-runbook" key={item.id} onClick={() => open(item.id)}>
+          <div className="dsh-pw-runbook-top">
+            <span className={`dsh-pw-badge${hasActive ? ' is-active' : ''}`}>
+              <span className={`dsh-pw-dot dot-${hasActive ? 'success' : 'neutral'}`} aria-hidden="true" />
+              {isLatestActive ? t('active') : hasActive ? `${t('active')} v${item.activeVersion}` : t('draft')}
+            </span>
+            <code className="dsh-pw-runbook-origin" title={`${item.origin}${item.path}`}>{item.origin}{item.path}</code>
+          </div>
+
+          <h3 className="dsh-pw-runbook-title">{item.name}</h3>
+          <p className="dsh-pw-runbook-task">{item.task}</p>
+          {item.instructionsPreview ? <p className="dsh-pw-runbook-instructions">{item.instructionsPreview}</p> : null}
+
+          <div className="dsh-pw-runbook-footer" onClick={event => event.stopPropagation()}>
+            <div className="dsh-pw-runbook-meta">
+              <span>v{item.version}{item.versionCount > 1 ? ` / ${item.versionCount}` : ''}</span>
+              <span>·</span>
+              <span>{item.stepCount} {t('steps')}</span>
+              <span>·</span>
+              <span className="is-stat-ok">{item.successCount} ok</span>
+              <span className={item.failureCount > 0 ? 'is-stat-err' : undefined}>{item.failureCount} fail</span>
+            </div>
+            <div className="dsh-pw-runbook-actions">
+              <button type="button" className="dsh-pw-icon-btn is-danger" title={t('delete')} aria-label={`${t('delete')} ${item.name}`} onClick={() => setDeleteId(item.id)}>
+                <Icons.trash />
+              </button>
+              <ToggleSwitch
+                checked={isLatestActive}
+                disabled={state.saving}
+                label={`${t(isLatestActive ? 'disable' : 'enableVersion')} ${item.name}`}
+                onChange={event => toggle(event, item)}
+              />
+            </div>
+          </div>
+        </article>
+      })}
+    </div>}
+
+    <p className="dsh-pw-footnote">{t('runbooksNote')}</p>
+
+    {openId && state.selectedRunbook?.id === openId && <RunbookDetail
+      item={state.selectedRunbook}
+      versions={state.runbookVersions ?? []}
+      busy={state.saving}
+      editing={editing}
+      setEditing={setEditing}
+      request={request}
+      onOpen={open}
+      onClose={close}
+      onDelete={setDeleteId}
+      t={t}
+    />}
+
+    {deleteId && <ConfirmDialog
+      title={t('deleteRunbook')}
+      body={t('deleteRunbookHint')}
+      busy={state.saving}
+      onCancel={() => setDeleteId('')}
+      onConfirm={async () => {
+        if (await request('runbook-delete', { id: deleteId })) {
+          if (openId === deleteId) close()
+          setDeleteId('')
+        }
+      }}
+      t={t}
+    />}
   </section>
 }
 
@@ -103,54 +656,110 @@ function RunbookDetail({ item, versions, busy, editing, setEditing, request, onO
   useDialogDismiss(onClose)
   const set = (key, value) => setDraft(current => ({ ...current, [key]: value }))
   const save = async () => {
-    const ok = await request('runbook-revise', { id: item.id, name: draft.name, task: draft.task, instructions: draft.instructions,
-      inputs: lines(draft.inputs), preconditions: lines(draft.preconditions), successCriteria: draft.successCriteria })
+    const ok = await request('runbook-revise', {
+      id: item.id, name: draft.name, task: draft.task, instructions: draft.instructions,
+      inputs: lines(draft.inputs), preconditions: lines(draft.preconditions), successCriteria: draft.successCriteria,
+    })
     if (ok) onClose()
   }
-  return <div className="dsh-pw-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}><section className="dsh-pw-dialog dsh-pw-runbook-dialog" role="dialog" aria-modal="true" aria-labelledby="dsh-pw-runbook-title">
-    <header><div><span className={`dsh-pw-badge ${item.enabled ? 'is-active' : ''}`}>{t(item.enabled ? 'active' : 'draft')}</span><h3 id="dsh-pw-runbook-title">{item.name}</h3><p>{item.origin}{item.path} · {t('version')} {item.version}</p></div><button className="dsh-pw-icon-button" type="button" onClick={onClose} aria-label={t('close')}>×</button></header>
-    {editing ? <div className="dsh-pw-runbook-edit"><label>{t('runbookName')}<input value={draft.name} onChange={event => set('name', event.target.value)} /></label><label>{t('runbookTask')}<input value={draft.task} onChange={event => set('task', event.target.value)} /></label>
-      <label>{t('inputs')}<textarea rows="3" value={draft.inputs} onChange={event => set('inputs', event.target.value)} placeholder={t('onePerLine')} /></label><label>{t('preconditions')}<textarea rows="3" value={draft.preconditions} onChange={event => set('preconditions', event.target.value)} placeholder={t('onePerLine')} /></label>
-      <label className="is-wide">{t('instructions')}<textarea rows="7" value={draft.instructions} onChange={event => set('instructions', event.target.value)} /></label><label className="is-wide">{t('successCriteria')}<textarea rows="3" value={draft.successCriteria} onChange={event => set('successCriteria', event.target.value)} /></label>
-    </div> : <div className="dsh-pw-runbook-body"><section><h4>{t('runbookTask')}</h4><p>{item.task}</p></section>{item.inputs.length ? <section><h4>{t('inputs')}</h4><div className="dsh-pw-chips">{item.inputs.map(value => <span key={value}>{value}</span>)}</div></section> : null}
-      {item.preconditions.length ? <section><h4>{t('preconditions')}</h4><ul>{item.preconditions.map(value => <li key={value}>{value}</li>)}</ul></section> : null}{item.instructions ? <section><h4>{t('instructions')}</h4><p className="dsh-pw-preserve">{item.instructions}</p></section> : null}
-      {item.successCriteria ? <section><h4>{t('successCriteria')}</h4><p className="dsh-pw-preserve">{item.successCriteria}</p></section> : null}<section><div className="dsh-pw-section-title"><h4>{t('steps')}</h4><span>{item.steps.length}</span></div>{item.steps.length ? <ol className="dsh-pw-steps">{item.steps.map((step, index) => <RunbookStep key={`${step.type}-${index}`} step={step} index={index} t={t} />)}</ol> : <p>{t('noRecordedSteps')}</p>}</section>
-      <section><div className="dsh-pw-section-title"><h4>{t('versions')}</h4><span>{versions.length}</span></div><div className="dsh-pw-versions">{versions.map(version => <button type="button" aria-pressed={version.id === item.id} key={version.id} onClick={() => onOpen(version.id)}>v{version.version}<small>{version.enabled ? t('active') : formatDate(version.updatedAt)}</small></button>)}</div></section>
-    </div>}
-    <footer><button type="button" className="is-danger" onClick={() => onDelete(item.id)}>{t('delete')}</button><span /><button type="button" onClick={() => setEditing(!editing)}>{t(editing ? 'cancel' : 'edit')}</button>{editing ? <button type="button" className="is-primary" disabled={busy || !draft.name.trim() || !draft.task.trim()} onClick={save}>{t(busy ? 'saving' : 'saveRevision')}</button> : <button type="button" className="is-primary" disabled={busy} onClick={() => request('runbook-enable', { id: item.id, enabled: !item.enabled })}>{t(item.enabled ? 'disable' : 'enableVersion')}</button>}</footer>
-  </section></div>
+
+  return <div className="dsh-pw-overlay" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+    <section className="dsh-pw-dialog" role="dialog" aria-modal="true" aria-labelledby="dsh-pw-runbook-title">
+      <header className="dsh-pw-dialog-head">
+        <div>
+          <span className={`dsh-pw-badge${item.enabled ? ' is-active' : ''}`}>
+            <span className={`dsh-pw-dot dot-${item.enabled ? 'success' : 'neutral'}`} aria-hidden="true" />
+            {t(item.enabled ? 'active' : 'draft')}
+          </span>
+          <h3 id="dsh-pw-runbook-title">{item.name}</h3>
+          <p className="dsh-pw-dialog-sub"><code>{item.origin}{item.path}</code> · {t('version')} {item.version}</p>
+        </div>
+        <button className="dsh-pw-icon-btn" type="button" onClick={onClose} aria-label={t('close')}><Icons.x /></button>
+      </header>
+
+      {editing ? <div className="dsh-pw-dialog-body dsh-pw-grid">
+        <label className="dsh-pw-field"><span>{t('runbookName')}</span><input value={draft.name} onChange={event => set('name', event.target.value)} /></label>
+        <label className="dsh-pw-field"><span>{t('runbookTask')}</span><input value={draft.task} onChange={event => set('task', event.target.value)} /></label>
+        <label className="dsh-pw-field"><span>{t('inputs')}</span><textarea rows={3} className="is-mono" value={draft.inputs} onChange={event => set('inputs', event.target.value)} placeholder={t('onePerLine')} /></label>
+        <label className="dsh-pw-field"><span>{t('preconditions')}</span><textarea rows={3} value={draft.preconditions} onChange={event => set('preconditions', event.target.value)} placeholder={t('onePerLine')} /></label>
+        <label className="dsh-pw-field is-wide"><span>{t('instructions')}</span><textarea rows={7} className="is-mono" value={draft.instructions} onChange={event => set('instructions', event.target.value)} /></label>
+        <label className="dsh-pw-field is-wide"><span>{t('successCriteria')}</span><textarea rows={3} value={draft.successCriteria} onChange={event => set('successCriteria', event.target.value)} /></label>
+      </div> : <div className="dsh-pw-dialog-body">
+        <section className="dsh-pw-detail-sec"><h4>{t('runbookTask')}</h4><p>{item.task}</p></section>
+        {item.inputs.length > 0 && <section className="dsh-pw-detail-sec"><h4>{t('inputs')}</h4><div className="dsh-pw-chips">{item.inputs.map(value => <code key={value}>{value}</code>)}</div></section>}
+        {item.preconditions.length > 0 && <section className="dsh-pw-detail-sec"><h4>{t('preconditions')}</h4><ul className="dsh-pw-bullets">{item.preconditions.map(value => <li key={value}>{value}</li>)}</ul></section>}
+        {item.instructions && <section className="dsh-pw-detail-sec"><h4>{t('instructions')}</h4><p className="dsh-pw-preserve">{item.instructions}</p></section>}
+        {item.successCriteria && <section className="dsh-pw-detail-sec"><h4>{t('successCriteria')}</h4><p className="dsh-pw-preserve">{item.successCriteria}</p></section>}
+        <section className="dsh-pw-detail-sec">
+          <div className="dsh-pw-sec-head"><h4>{t('steps')}</h4><span className="dsh-pw-tab-count">{item.steps.length}</span></div>
+          {item.steps.length
+            ? <ol className="dsh-pw-steps">{item.steps.map((step, index) => <RunbookStep key={`${step.type}-${index}`} step={step} index={index} t={t} />)}</ol>
+            : <p className="dsh-pw-muted">{t('noRecordedSteps')}</p>}
+        </section>
+        <section className="dsh-pw-detail-sec">
+          <div className="dsh-pw-sec-head"><h4>{t('versions')}</h4><span className="dsh-pw-tab-count">{versions.length}</span></div>
+          <div className="dsh-pw-versions">
+            {versions.map(version => <button type="button" className={version.id === item.id ? 'is-active' : undefined} aria-pressed={version.id === item.id} key={version.id} onClick={() => onOpen(version.id)}>
+              <strong>v{version.version}</strong>
+              <small>{version.enabled ? t('active') : formatDate(version.updatedAt)}</small>
+            </button>)}
+          </div>
+        </section>
+      </div>}
+
+      <footer className="dsh-pw-dialog-foot">
+        <button type="button" className="dsh-pw-btn dsh-pw-btn-danger" onClick={() => onDelete(item.id)}><Icons.trash /><span>{t('delete')}</span></button>
+        <span className="dsh-pw-spacer" />
+        <button type="button" className="dsh-pw-btn" onClick={() => setEditing(!editing)}>{!editing && <Icons.edit />}<span>{t(editing ? 'cancel' : 'edit')}</span></button>
+        {editing
+          ? <button type="button" className="dsh-pw-btn dsh-pw-btn-primary" disabled={busy || !draft.name.trim() || !draft.task.trim()} onClick={save}>{t(busy ? 'saving' : 'saveRevision')}</button>
+          : <button type="button" className="dsh-pw-btn dsh-pw-btn-primary" disabled={busy} onClick={() => request('runbook-enable', { id: item.id, enabled: !item.enabled })}>{t(item.enabled ? 'disable' : 'enableVersion')}</button>}
+      </footer>
+    </section>
+  </div>
 }
 
 function RunbookStep({ step, index, t }) {
-  const title = step.type === 'act' ? `${step.action ?? t('action')} · ${step.role ?? ''} ${step.name ?? ''}` : step.type === 'request' ? `${step.method ?? 'GET'} ${step.path ?? ''}` : step.type === 'open' ? step.url ?? t('open') : step.type === 'wait' ? t('wait') : step.type
+  const title = step.type === 'act' ? `${step.action ?? t('action')} · ${step.role ?? ''} ${step.name ?? ''}`
+    : step.type === 'request' ? `${step.method ?? 'GET'} ${step.path ?? ''}`
+    : step.type === 'open' ? step.url ?? t('open')
+    : step.type === 'wait' ? t('wait') : step.type
   const detail = step.type === 'request' ? [...(step.queryKeys ?? []), ...(step.bodyKeys ?? [])].join(' · ') : step.frameUrl ?? ''
-  return <li><span>{String(index + 1).padStart(2, '0')}</span><div><strong>{title}</strong>{detail ? <p>{detail}</p> : null}</div>{step.status ? <em>{step.status}</em> : null}</li>
+  return <li>
+    <span className="dsh-pw-step-idx">{String(index + 1).padStart(2, '0')}</span>
+    <div className="dsh-pw-step-copy"><strong>{title}</strong>{detail ? <p>{detail}</p> : null}</div>
+    {step.status ? <em className="dsh-pw-step-status">{step.status}</em> : null}
+  </li>
 }
 
-function ConfirmDialog({ title, body, busy, onCancel, onConfirm, t }) { useDialogDismiss(onCancel); return <div className="dsh-pw-overlay is-confirm" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onCancel() }}><section className="dsh-pw-dialog dsh-pw-confirm" role="alertdialog" aria-modal="true" aria-labelledby="dsh-pw-confirm-title"><header><h3 id="dsh-pw-confirm-title">{title}</h3></header><p>{body}</p><footer><button type="button" onClick={onCancel}>{t('cancel')}</button><button type="button" className="is-danger" disabled={busy} onClick={onConfirm}>{t('confirmDelete')}</button></footer></section></div> }
+function ConfirmDialog({ title, body, busy, onCancel, onConfirm, t }) {
+  useDialogDismiss(onCancel)
+  return <div className="dsh-pw-overlay is-confirm" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && !busy) onCancel() }}>
+    <section className="dsh-pw-dialog dsh-pw-confirm" role="alertdialog" aria-modal="true" aria-labelledby="dsh-pw-confirm-title">
+      <div className="dsh-pw-confirm-body">
+        <div className="dsh-pw-confirm-icon" aria-hidden="true"><Icons.alert /></div>
+        <h3 id="dsh-pw-confirm-title">{title}</h3>
+        <p>{body}</p>
+      </div>
+      <footer className="dsh-pw-dialog-foot">
+        <button type="button" className="dsh-pw-btn" disabled={busy} onClick={onCancel}>{t('cancel')}</button>
+        <button type="button" className="dsh-pw-btn dsh-pw-btn-solid-danger" disabled={busy} onClick={onConfirm}>{t('confirmDelete')}</button>
+      </footer>
+    </section>
+  </div>
+}
 
-const editableRunbook = item => ({ name: item.name, task: item.task, instructions: item.instructions ?? '', inputs: (item.inputs ?? []).join('\n'), preconditions: (item.preconditions ?? []).join('\n'), successCriteria: item.successCriteria ?? '' })
+const editableRunbook = item => ({
+  name: item.name, task: item.task, instructions: item.instructions ?? '',
+  inputs: (item.inputs ?? []).join('\n'), preconditions: (item.preconditions ?? []).join('\n'),
+  successCriteria: item.successCriteria ?? '',
+})
 const lines = value => value.split(/\r?\n/).map(item => item.trim()).filter(Boolean)
 const formatDate = value => new Date(value).toLocaleDateString()
-function useDialogDismiss(onDismiss) { useEffect(() => { const listener = event => { if (event.key === 'Escape') onDismiss() }; document.addEventListener('keydown', listener); return () => document.removeEventListener('keydown', listener) }, [onDismiss]) }
-
-function Check({ label, ok, value }) {
-  return <div className="dsh-pw-check"><strong><i className={`dsh-pw-dot${ok ? ' dsh-pw-dot-ok' : ''}`} />{label}</strong><span>{value}</span></div>
-}
-
-
-export function PlaywrightIcon({ size = 16 }) {
-  return <svg viewBox="0 0 16 16" width={size} height={size} fill="none" aria-hidden="true" style={{ display: "block" }}>
-    <rect x="1.75" y="2.5" width="12.5" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.3" />
-    <path d="M1.75 6h12.5" stroke="currentColor" strokeWidth="1.3" />
-    <circle cx="4.25" cy="4.25" r="0.75" fill="currentColor" />
-    <circle cx="6.75" cy="4.25" r="0.75" fill="currentColor" />
-    <path d="M5.5 9.5l2 2 3.5-3.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-  </svg>
-}
-
-export function PlaywrightPage(props) {
-  return <div className="dsh-pw-page">
-    <BrowserSettings {...props} />
-  </div>
+function useDialogDismiss(onDismiss) {
+  useEffect(() => {
+    const listener = event => { if (event.key === 'Escape') onDismiss() }
+    document.addEventListener('keydown', listener)
+    return () => document.removeEventListener('keydown', listener)
+  }, [onDismiss])
 }
