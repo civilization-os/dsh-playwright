@@ -56,7 +56,7 @@ export async function apply(ctx, config) {
   register('browser_open', 'Open an HTTP(S) URL in a managed page. Returns identity only; call browser_snapshot for an unknown page.', {
     pageId: optionalText, url: text,
   }, args => browser.open(args.pageId, assertWebUrl(args.url)))
-  register('browser_snapshot', 'Read a bounded interactive projection of the page or one frame. mode="aria" uses Playwright native AI ariaSnapshot (compact semantic YAML with short refs like e2 / f1e3 and embedded iframes). Supports query/role filtering, pagination (offset/limit), disk persistence (savePath), and querying cached snapshots by snapshotId without re-evaluating the DOM. Use form mode to identify fields through labels, groups, table structure, and nearby visible text.', {
+  register('browser_snapshot', 'Read page or frame snapshot. mode="aria" returns compact YAML with native short refs (e2/f1e3) and iframes; interactive/form return r1/r2 refs. Filter cached snapshots via snapshotId + query/role/offset/limit.', {
     pageId: optionalText, frameId: optionalText, limit: { type: 'number' }, scopeCss: optionalText, includeCandidates: { type: 'boolean' }, mode: { type: 'string', enum: ['interactive', 'form', 'aria'] },
     query: optionalText, role: optionalText, offset: { type: 'number' }, savePath: optionalText, snapshotId: optionalText, summaryOnly: { type: 'boolean' },
     depth: { type: 'number' }, includeBoxes: { type: 'boolean' },
@@ -64,8 +64,8 @@ export async function apply(ctx, config) {
   register('browser_viewport', 'Get or set the browser viewport size (width and height in pixels) at runtime without restarting the browser. Apply to a specific page or across all managed pages for responsive layout testing.', {
     action: { type: 'string', enum: ['get', 'set'] }, pageId: optionalText, width: { type: 'number' }, height: { type: 'number' },
   }, args => browser.viewport(args))
-  register('browser_act', 'Act on one previously observed page or iframe element ref (supports short refs from interactive/form/aria snapshots). Returns a compact ARIA delta of page changes by default to avoid an extra snapshot round-trip. Actions: click, fill, select, press, check, uncheck, upload.', {
-    pageId: text, ref: text, action: { type: 'string', enum: ['click', 'fill', 'select', 'press', 'check', 'uncheck', 'upload'], required: true },
+  register('browser_act', 'Act on a snapshot ref (e*/f*e* for aria, r* for interactive/form). Returns a compact ARIA delta by default to skip an extra snapshot. pageId is optional when one tab is active.', {
+    pageId: optionalText, ref: text, action: { type: 'string', enum: ['click', 'fill', 'select', 'press', 'check', 'uncheck', 'upload'], required: true },
     value: optionalText, files: { type: 'array', items: { type: 'string' } },
     expectedText: optionalText, expectedUrl: optionalText, includeDelta: { type: 'boolean' },
   }, args => browser.act(args))
@@ -97,12 +97,12 @@ export async function apply(ctx, config) {
     limit: { type: 'number' },
     textContains: optionalText,
   }, args => browser.console(args.pageId, args.action, args.level, args.limit, args.textContains))
-  register('browser_wait', 'Wait for visible text, URL pattern, network idle state, or a specific API response across the page or selected frame.', {
-    pageId: text, frameId: optionalText, text: optionalText, url: optionalText,
+  register('browser_wait', 'Wait for visible text, URL, networkIdle, or networkUrl on a page/frame. pageId optional when one tab is active.', {
+    pageId: optionalText, frameId: optionalText, text: optionalText, url: optionalText,
     networkIdle: { type: 'boolean' }, networkUrl: optionalText,
   }, args => browser.wait(args.pageId, args.text, args.url, args.frameId, args.networkIdle, args.networkUrl))
-  register('browser_screenshot', 'Capture a page screenshot only when semantic page information is insufficient.', {
-    pageId: text,
+  register('browser_screenshot', 'Capture a plain page screenshot when semantic snapshot is insufficient.', {
+    pageId: optionalText,
   }, args => browser.screenshot(args.pageId))
   register('browser_visual_act', 'Interact with the page by coordinates (x, y) using visual or mouse actions: click, doubleClick, rightClick, hover, drag, type, press, scroll, down, up. Supports pixel, 0-1 normalized, 0-1000 normalized, and percentage coordinates with visual click feedback.', {
     pageId: optionalText,
@@ -162,16 +162,16 @@ export async function apply(ctx, config) {
       additionalProperties: true,
     },
   }, args => browser.visualClick(args))
-  register('browser_query', 'Read one bounded DOM fact through fixed operations. CSS only scopes this read and never acts on a target; use snapshot refs for actions.', {
-    pageId: text, frameId: optionalText, scopeCss: text,
+  register('browser_query', 'Read one bounded DOM fact (CSS scopes read only; use snapshot refs to act).', {
+    pageId: optionalText, frameId: optionalText, scopeCss: text,
     read: { type: 'string', enum: ['text', 'count', 'checked', 'value', 'attribute'], required: true }, attribute: optionalText,
   }, args => browser.query(args.pageId, args.frameId, args.scopeCss, args.read, args.attribute))
-  register('browser_network', 'Inspect bounded network records captured for one managed page. Lists are summaries; request/response headers and textual response bodies require an explicit detail or body action. Truncated responses include a notice and can be saved completely via downloadPath. Sensitive headers and URL query values are never exposed.', {
-    pageId: text, action: { type: 'string', enum: ['list', 'detail', 'body', 'clear'], required: true }, requestId: optionalText,
+  register('browser_network', 'Inspect/clear page network logs (list/detail/body/clear). Sensitive headers & query values are redacted.', {
+    pageId: optionalText, action: { type: 'string', enum: ['list', 'detail', 'body', 'clear'], required: true }, requestId: optionalText,
     limit: { type: 'number' }, resourceType: optionalText, status: { type: 'number' }, urlContains: optionalText, maxBodyBytes: { type: 'number' },
     downloadPath: optionalText,
   }, args => browser.network(args.pageId, args.action, args.requestId, args.limit, args.resourceType, args.status, args.urlContains, args.maxBodyBytes, args.downloadPath))
-  register('browser_request', 'Send an HTTP request through the browser context to complete work that page interaction cannot reach. pageId is optional; omit to use the shared browser context directly. Supports file uploads via files, binary downloads via downloadPath, and automatic Cookie synchronization.', browserRequestParameters,
+  register('browser_request', 'Send an HTTP request using browser context cookies (supports files upload & downloadPath).', browserRequestParameters,
     args => browser.requestApi(args.pageId, args.requestId, args.url, args.method, args.headers, args.query, args.body, args.bodyPatch, args.maxBodyBytes, args.files, args.downloadPath, args.timeoutMs, args.maxRedirects))
   register('browser_route', 'Configure network route rules across the browser context: mock API responses, block resource types (e.g. image, media, font) to accelerate loading, list active rules, or clear them.', {
     action: { type: 'string', enum: ['mock', 'block', 'list', 'clear'], required: true },
@@ -192,7 +192,7 @@ export async function apply(ctx, config) {
   register('browser_runbook_get', 'Load one enabled operation manual by id. Current page semantics must still be checked before every action.', {
     id: text,
   }, args => runbooks.get(args.id))
-  register('browser_runbook_save', 'Create or revise a disabled site operation-manual draft with descriptive instructions and an optional current verified trajectory. Set previousId to preserve omitted fields and attach a later browser trajectory. Call only after the user explicitly asks to save or update the procedure. Never include credentials or submitted values.', {
+  register('browser_runbook_save', 'Save/revise a disabled operation-manual draft only when explicitly requested by the user. Never store credentials or submitted values.', {
     pageId: optionalText, url: optionalText, name: optionalText, task: optionalText, instructions: optionalText, previousId: optionalText,
     inputs: { type: 'array', items: { type: 'string' } }, preconditions: { type: 'array', items: { type: 'string' } }, successCriteria: optionalText,
     userRequested: { type: 'boolean', required: true },

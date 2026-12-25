@@ -41,10 +41,10 @@ test('short ref IDs, aria mode snapshot, and act delta work end-to-end', async t
   const pageId = manager.track(page)
   manager.page = async () => page
 
-  // 1. interactive mode yields short refs (e1, e2...)
+  // 1. interactive mode yields short r-prefixed refs (r1, r2...) isolated from aria refs (e1, e2...)
   const interactive = await manager.snapshot({ pageId, mode: 'interactive' })
   assert.ok(interactive.elements.length >= 1)
-  assert.match(interactive.elements[0].ref, /^e\d+$/)
+  assert.match(interactive.elements[0].ref, /^r\d+$/)
 
   // 2. aria mode yields Playwright native AI snapshot with [ref=...]
   const ariaSnap = await manager.snapshot({ pageId, mode: 'aria' })
@@ -166,4 +166,74 @@ test('browser_console captures logs, warnings, errors, and pageerror', async t =
   const cleared = await manager.console(pageId, 'clear')
   assert.ok(cleared.cleared >= 4)
   assert.equal((await manager.console(pageId, 'list')).captured, 0)
+})
+
+test('nextRef is globally unique across pages and pruneRefs enforces per-page limits', async () => {
+  const manager = new BrowserManager({ read: async () => defaults }, '')
+  const r1 = manager.nextRef('p1')
+  const r2 = manager.nextRef('p2')
+  assert.notEqual(r1, r2)
+  assert.match(r1, /^r\d+$/)
+  assert.match(r2, /^r\d+$/)
+
+  const now = Date.now()
+  let disposed = 0
+  for (let i = 0; i < 400; i += 1) {
+    manager.refs.set(`p1-${i}`, { pageId: 'p1', createdAt: now, handle: { dispose: async () => { disposed += 1 } } })
+    manager.refs.set(`p2-${i}`, { pageId: 'p2', createdAt: now, handle: { dispose: async () => { disposed += 1 } } })
+  }
+  await manager.pruneRefs()
+  assert.equal(manager.refs.size, 800)
+  assert.equal(disposed, 0)
+
+  // Adding 101 more to p1 evicts only p1's oldest 1
+  for (let i = 400; i < 501; i += 1) {
+    manager.refs.set(`p1-${i}`, { pageId: 'p1', createdAt: now, handle: { dispose: async () => { disposed += 1 } } })
+  }
+  await manager.pruneRefs()
+  assert.equal(disposed, 1)
+  assert.equal(manager.refs.has('p1-0'), false)
+  assert.equal(manager.refs.has('p2-0'), true)
+})
+
+test('aria refs auto-rebind by unique (role, name) after SPA DOM replacement and fail fast when missing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-pw-rebind-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const browser = await launchTestBrowser()
+  if (!browser) return t.skip('no Chrome, Edge, or cached Chromium is available')
+  t.after(() => browser.close())
+
+  const page = await browser.newPage()
+  await page.setContent('<button id="save" onclick="window.__saved = (window.__saved || 0) + 1">Save Changes</button>')
+
+  const manager = new BrowserManager({ read: async () => defaults }, dir)
+  const pageId = manager.track(page)
+  manager.page = async () => page
+
+  const snap = await manager.snapshot({ pageId, mode: 'aria' })
+  const match = snap.aria.match(/button "Save Changes" \[ref=([^\]]+)\]/)
+  assert.ok(match)
+  const ariaRef = match[1]
+
+  // Simulate React/Vue remount replacing the exact DOM element without navigation
+  await page.evaluate(() => {
+    const oldBtn = document.getElementById('save')
+    const fresh = document.createElement('button')
+    fresh.id = 'save-remounted'
+    fresh.textContent = 'Save Changes'
+    fresh.onclick = () => { window.__saved = (window.__saved || 0) + 1 }
+    oldBtn.replaceWith(fresh)
+  })
+
+  const acted = await manager.act({ pageId, ref: ariaRef, action: 'click' })
+  assert.equal(acted.ok, true)
+  assert.equal(acted.rebound, true)
+  assert.equal(await page.evaluate(() => window.__saved), 1)
+
+  // Completely remove the button -> should fail fast with actionable message including role/name
+  await page.evaluate(() => { document.getElementById('save-remounted')?.remove() })
+  await assert.rejects(
+    manager.act({ pageId, ref: ariaRef, action: 'click' }),
+    /stale aria element reference.*button "Save Changes".*browser_snapshot/i,
+  )
 })

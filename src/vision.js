@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve, extname, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -586,6 +586,20 @@ export async function executeVisualAct(page, options = {}) {
  * - 直接返回 base64 便于多模态大模型直接感知
  * - 自动落盘与返回文件路径
  */
+async function pruneOldFiles(dir, maxFiles = 80) {
+  try {
+    const names = await readdir(dir)
+    if (names.length <= maxFiles) return
+    const stats = await Promise.all(names.map(async name => {
+      const fullPath = join(dir, name)
+      const info = await stat(fullPath).catch(() => null)
+      return info?.isFile() ? { fullPath, mtimeMs: info.mtimeMs } : null
+    }))
+    const files = stats.filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs)
+    await Promise.all(files.slice(maxFiles).map(item => rm(item.fullPath, { force: true }).catch(() => {})))
+  } catch {}
+}
+
 export async function captureVisualScreenshot(page, homeDir, options = {}) {
   const {
     grid = false,
@@ -659,6 +673,7 @@ export async function captureVisualScreenshot(page, homeDir, options = {}) {
     }
 
     const buffer = await page.screenshot(screenshotOptions)
+    if (!savePath) void pruneOldFiles(screenshotDir, 80)
     const base64Data = returnBase64 ? `data:image/${format === 'jpeg' ? 'jpeg' : 'png'};base64,${buffer.toString('base64')}` : undefined
 
     return {
@@ -1057,10 +1072,12 @@ export class VisionGrounder {
     let visionFallbackReason
 
     if (apiKey) {
-      // 捕获带有网格或标注的高清晰度视觉截图
+      // Capture compact JPEG for faster VLM upload and lower latency
       const shot = await captureVisualScreenshot(page, this.homeDir, {
         grid,
         som,
+        format: 'jpeg',
+        quality: 80,
         returnBase64: true,
       })
 

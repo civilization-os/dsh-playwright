@@ -34,9 +34,12 @@ export function createWebHandler(settings, browser, runbooks) {
         signal?.throwIfAborted()
         const current = await settings.read()
         const updated = validateSettings({ ...current, connectionMode: 'cdp', cdpEndpoint: launched.endpoint })
+        const modeOrEndpointChanged = current.connectionMode !== updated.connectionMode || current.cdpEndpoint !== updated.cdpEndpoint
         await settings.write(updated)
-        await browser.dispose()
-        return { ok: true, value: { ...(await statusValue(true)), launched } }
+        if (modeOrEndpointChanged) await browser.dispose()
+        // Keep the fresh verified probe result so cold-starting Chrome isn't immediately flagged failed by a short 5s connectOverCDP probe
+        browser.lastProbe = { key: `cdp:${updated.cdpEndpoint}:${updated.timeoutMs}`, launch: 'available', error: undefined }
+        return { ok: true, value: { ...(await statusValue(false)), launched } }
       }
       if (endpoint === 'viewport') {
         const value = await browser.viewport(payload)
