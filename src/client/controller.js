@@ -6,7 +6,7 @@ export class BrowserController {
       ignoreHTTPSErrors: false, exposeAuthFields: false, trustedOrigins: [],
       visionBaseUrl: '', visionApiKey: '', visionModel: '', visualHighlight: true,
     },
-    browsers: [], selected: '', launch: 'unchecked', activePages: 0,
+    browsers: [], selected: '', launch: 'unchecked', probeError: '', activePages: 0,
     connectionMode: 'launch', cdpConnected: false,
     runbooks: [], selectedRunbook: undefined, runbookVersions: [],
     loading: true, saving: false, error: '', saved: false, lastAction: '',
@@ -35,15 +35,22 @@ export class BrowserController {
       const result = await this.call(endpoint, args, this.lifetime.signal)
       if (this.lifetime.signal.aborted || requestId !== this.requestId) return false
       if (!result.ok) {
-        if (!silent) this.publish({ loading: false, saving: false, error: 'failed', saved: false })
+        const message = typeof result.error?.message === 'string' && result.error.message.trim()
+          ? result.error.message.trim()
+          : 'failed'
+        if (!silent) this.publish({ loading: false, saving: false, error: message, saved: false })
         return false
       }
+      const nextValue = result.value && Object.hasOwn(result.value, 'launch')
+        ? { ...result.value, probeError: result.value.probeError || '' }
+        : result.value
       this.publish(silent
-        ? result.value
-        : { ...result.value, loading: false, saving: false, saved: endpoint === 'save' || endpoint === 'launch-cdp' || endpoint === 'runbook-revise' })
+        ? nextValue
+        : { ...nextValue, loading: false, saving: false, saved: endpoint === 'save' || endpoint === 'launch-cdp' || endpoint === 'runbook-revise' })
       return true
-    } catch {
-      if (!silent && requestId === this.requestId) this.publish({ loading: false, saving: false, error: 'failed', saved: false })
+    } catch (err) {
+      const message = typeof err?.message === 'string' && err.message.trim() ? err.message.trim() : 'failed'
+      if (!silent && requestId === this.requestId) this.publish({ loading: false, saving: false, error: message, saved: false })
       return false
     } finally {
       if (silent) this.silentPending = false

@@ -56,11 +56,11 @@ export async function apply(ctx, config) {
   register('browser_open', 'Open an HTTP(S) URL in a managed page. Returns identity only; call browser_snapshot for an unknown page.', {
     pageId: optionalText, url: text,
   }, args => browser.open(args.pageId, assertWebUrl(args.url)))
-  register('browser_snapshot', 'Read page or frame snapshot. mode="aria" returns compact YAML with native short refs (e2/f1e3) and iframes; interactive/form return r1/r2 refs. Filter cached snapshots via snapshotId + query/role/offset/limit.', {
+  register('browser_snapshot', 'Read page or frame snapshot. Defaults to mode="aria" (compact YAML with native short refs e2/f1e3 and iframes); pass mode="form" for complex form label inference or mode="interactive" for r1/r2 DOM refs. Filter cached snapshots via snapshotId + query/role/offset/limit.', {
     pageId: optionalText, frameId: optionalText, limit: { type: 'number' }, scopeCss: optionalText, includeCandidates: { type: 'boolean' }, mode: { type: 'string', enum: ['interactive', 'form', 'aria'] },
     query: optionalText, role: optionalText, offset: { type: 'number' }, savePath: optionalText, snapshotId: optionalText, summaryOnly: { type: 'boolean' },
     depth: { type: 'number' }, includeBoxes: { type: 'boolean' },
-  }, args => browser.snapshot(args))
+  }, args => browser.snapshot({ ...args, mode: args.mode ?? (args.includeCandidates ? 'interactive' : 'aria') }))
   register('browser_viewport', 'Get or set the browser viewport size (width and height in pixels) at runtime without restarting the browser. Apply to a specific page or across all managed pages for responsive layout testing.', {
     action: { type: 'string', enum: ['get', 'set'] }, pageId: optionalText, width: { type: 'number' }, height: { type: 'number' },
   }, args => browser.viewport(args))

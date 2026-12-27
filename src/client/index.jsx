@@ -32,6 +32,48 @@ export function apply(ctx) {
     name: 'sidebar.panellist', id: PANEL_ID, order: 22, locale: namespace,
     label: () => t('panel'),
   }, PlaywrightIcon))
+
+  const LIVE_TAB_ID = '@civilization/deepseek-harness-playwright:live'
+  ctx.inject(['sidebarRightTabs'], scope => {
+    const SidebarTitle = props => <LiveSidebarTitle t={props?.t || t} />
+    const SidebarPane = props => <LiveSidebarPane t={props?.t || t} />
+    scope.effect(() => scope.sidebarRightTabs.register({
+      id: LIVE_TAB_ID,
+      kind: 'playwright-live',
+      priority: 'extension',
+      title: () => t('liveTabTitle'),
+      guide: [{
+        id: 'playwright-live',
+        order: 25,
+        title: () => t('liveTabTitle'),
+        description: () => t('liveTabGuideDesc'),
+        icon: PlaywrightIcon,
+      }],
+    }))
+    scope.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+      name: 'sidebar.right.pane.tab',
+      key: LIVE_TAB_ID,
+      locale: namespace,
+    }, SidebarPane)))
+    scope.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () => ctx.slots.register({
+      name: 'sidebar.right.pane.tab.title',
+      key: LIVE_TAB_ID,
+      locale: namespace,
+    }, SidebarTitle)))
+  })
+}
+
+function LiveSidebarTitle({ t }) {
+  return <>
+    <PlaywrightIcon size={15} />
+    <span>{t('liveTabTitle')}</span>
+  </>
+}
+
+function LiveSidebarPane({ t }) {
+  return <div className="dsh-pw-sidebar-live">
+    <LiveViewWorkbench compact t={t} />
+  </div>
 }
 
 /* ── Minimal SVG Icon Set (1.5px stroke, currentColor) ─────────────────────── */
@@ -54,6 +96,10 @@ const Icons = {
   copy: () => <svg {...IconProps}><rect x="5.5" y="5.5" width="7.75" height="7.75" rx="1.25" /><path d="M10.5 5.5V4A1.25 1.25 0 0 0 9.25 2.75H4A1.25 1.25 0 0 0 2.75 4v5.25A1.25 1.25 0 0 0 4 10.5h1.5" /></svg>,
   trash: () => <svg {...IconProps}><path d="M3 4.5h10M6 4.5V3.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75V4.5m1.75 0-.55 8a1.25 1.25 0 0 1-1.25 1.15H6.05A1.25 1.25 0 0 1 4.8 12.5l-.55-8" /></svg>,
   edit: () => <svg {...IconProps}><path d="M11.3 2.7a1.3 1.3 0 0 1 1.85 1.85L5.8 11.9l-2.6.65.65-2.6 7.45-7.25Z" /></svg>,
+  plus: () => <svg {...IconProps}><path d="M8 3.25v9.5M3.25 8h9.5" /></svg>,
+  arrowLeft: () => <svg {...IconProps}><path d="M10 3.75 5.75 8 10 12.25" /></svg>,
+  arrowRight: () => <svg {...IconProps}><path d="M6 3.75 10.25 8 6 12.25" /></svg>,
+  monitor: () => <svg {...IconProps}><rect x="2" y="2.75" width="12" height="8.5" rx="1.75" /><path d="M5.5 13.5h5M8 11.25v2.25" /></svg>,
 }
 
 export function PlaywrightIcon({ size = 16 }) {
@@ -109,7 +155,8 @@ function ToastBar({ state, t }) {
     return () => window.clearTimeout(timer)
   }, [state.saved])
   if (state.error) {
-    return <div className="dsh-pw-toast is-error" role="alert"><Icons.alert /><span>{t('failed')}</span></div>
+    const message = state.error === 'failed' ? t('failed') : state.error
+    return <div className="dsh-pw-toast is-error" role="alert" title={message}><Icons.alert /><span>{message}</span></div>
   }
   if (showSaved) {
     return <div className="dsh-pw-toast is-success" role="status"><Icons.check /><span>{t('saved')}</span></div>
@@ -180,6 +227,7 @@ export function PlaywrightPage({ t, useBrowser, request }) {
 
   const tabs = [
     { id: 'settings', label: t('tabSettings') },
+    { id: 'live', label: t('tabLive'), count: state.activePages > 0 ? state.activePages : undefined },
     { id: 'runbooks', label: t('tabRunbooks'), count: state.runbooks.length },
   ]
 
@@ -246,7 +294,7 @@ export function PlaywrightPage({ t, useBrowser, request }) {
 
       <div className="dsh-pw-actionbar">
         <p className="dsh-pw-actionbar-hint">
-          {t(activeTab === 'settings' ? (isCdp ? 'cdpProfile' : 'profile') : 'runbooksIntro')}
+          {t(activeTab === 'settings' ? (isCdp ? 'cdpProfile' : 'profile') : activeTab === 'live' ? 'liveIntro' : 'runbooksIntro')}
         </p>
         <div className="dsh-pw-actionbar-btns">
           <button
@@ -290,6 +338,11 @@ export function PlaywrightPage({ t, useBrowser, request }) {
               <strong className="is-num">{state.activePages}</strong>
             </div>
           </div>
+
+          {state.launch === 'failed' && state.probeError && <div className="dsh-pw-error-banner" role="alert">
+            <Icons.alert />
+            <span><strong>{t('probeErrorLabel')}</strong>{state.probeError}</span>
+          </div>}
 
           {/* Card 1: Browser & Runtime */}
           <section className="dsh-pw-surface">
@@ -511,10 +564,408 @@ export function PlaywrightPage({ t, useBrowser, request }) {
               </div>
             </div>
           </section>
-        </section> : <RunbookWorkbench state={state} request={request} t={t} />}
+        </section> : activeTab === 'live' ? <LiveViewWorkbench state={state} t={t} /> : <RunbookWorkbench state={state} request={request} t={t} />}
       </main>
     </div>
   </div>
+}
+
+/* ── Live View Workbench (CDP Screencast + Interactive Takeover) ───────────── */
+
+function LiveViewWorkbench({ compact = false, t }) {
+  const [pages, setPages] = useState([])
+  const [selectedPageId, setSelectedPageId] = useState('')
+  const [frame, setFrame] = useState(null)
+  const [urlInput, setUrlInput] = useState('')
+  const [urlEditing, setUrlEditing] = useState(false)
+  const [streamReady, setStreamReady] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [liveError, setLiveError] = useState('')
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || document.visibilityState === 'visible')
+  const imgRef = useRef(null)
+  const stageRef = useRef(null)
+  const urlInputRef = useRef(null)
+  const draggingRef = useRef(false)
+  const lastMoveRef = useRef(0)
+  const urlEditingRef = useRef(false)
+  const navigatingRef = useRef(false)
+
+  useEffect(() => {
+    urlEditingRef.current = urlEditing
+  }, [urlEditing])
+
+  useEffect(() => {
+    const onVisibility = () => setVisible(document.visibilityState === 'visible')
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [])
+
+  useEffect(() => {
+    if (!visible) {
+      setStreamReady(false)
+      return undefined
+    }
+    const query = selectedPageId ? `?pageId=${encodeURIComponent(selectedPageId)}` : ''
+    const es = new EventSource(`/playwright-browser/live/stream${query}`)
+    setLiveError('')
+
+    const onMeta = event => {
+      try {
+        const meta = JSON.parse(event.data)
+        const nextPages = Array.isArray(meta.pages) ? meta.pages : []
+        setPages(nextPages)
+        setStreamReady(true)
+        if (meta.pageId && meta.pageId !== selectedPageId) {
+          setSelectedPageId(meta.pageId)
+        } else if (!meta.pageId && nextPages.length === 0) {
+          setFrame(null)
+          setSelectedPageId('')
+        }
+        const active = nextPages.find(p => p.id === (meta.pageId || selectedPageId)) || nextPages[0]
+        if (active && !urlEditingRef.current && !navigatingRef.current) {
+          setUrlInput(active.rawUrl || active.url || '')
+        }
+      } catch {}
+    }
+
+    const onFrame = event => {
+      try {
+        const payload = JSON.parse(event.data)
+        if (!payload?.data) return
+        setFrame(payload)
+        setStreamReady(true)
+        setLiveError('')
+      } catch {}
+    }
+
+    const onStreamError = event => {
+      try {
+        if (event?.data) {
+          const parsed = JSON.parse(event.data)
+          if (parsed?.message) setLiveError(parsed.message)
+        }
+      } catch {}
+    }
+
+    es.addEventListener('meta', onMeta)
+    es.addEventListener('frame', onFrame)
+    es.addEventListener('error', onStreamError)
+    return () => {
+      es.removeEventListener('meta', onMeta)
+      es.removeEventListener('frame', onFrame)
+      es.removeEventListener('error', onStreamError)
+      es.close()
+    }
+  }, [selectedPageId, visible])
+
+  const activePage = pages.find(p => p.id === selectedPageId) || pages[0]
+  const activePageId = activePage?.id || selectedPageId
+
+  useEffect(() => {
+    if (!urlEditing && !navigatingRef.current && activePage) {
+      setUrlInput(activePage.rawUrl || activePage.url || '')
+    }
+  }, [activePage?.id, activePage?.rawUrl, activePage?.url, urlEditing])
+
+  const sendInput = async (payload, trackBusy = false) => {
+    if (trackBusy) setBusy(true)
+    setLiveError('')
+    try {
+      const res = await fetch('/playwright-browser/live-input', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const json = await res.json().catch(() => ({ ok: false }))
+      if (!json.ok) {
+        setLiveError(json.error?.message || t('failed'))
+        return false
+      }
+      if (Array.isArray(json.value?.pages)) setPages(json.value.pages)
+      if (json.value?.pageId && ['open-blank', 'new-tab'].includes(payload.action)) {
+        setSelectedPageId(json.value.pageId)
+      }
+      if (payload.action === 'close-tab' && payload.pageId === selectedPageId) {
+        setSelectedPageId(json.value?.pages?.[0]?.id || '')
+        setFrame(null)
+      }
+      return true
+    } catch (err) {
+      setLiveError(err?.message || t('failed'))
+      return false
+    } finally {
+      if (trackBusy) setBusy(false)
+    }
+  }
+
+  const normalizedPoint = event => {
+    const img = imgRef.current
+    if (!img) return null
+    const rect = img.getBoundingClientRect()
+    if (!(rect.width > 0) || !(rect.height > 0)) return null
+    const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+    const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
+    return { nx, ny }
+  }
+
+  useEffect(() => {
+    const img = imgRef.current
+    if (!img || !activePageId) return undefined
+    const onWheel = event => {
+      event.preventDefault()
+      const pt = normalizedPoint(event)
+      if (!pt) return
+      void sendInput({
+        action: 'wheel',
+        pageId: activePageId,
+        nx: pt.nx,
+        ny: pt.ny,
+        deltaX: Math.round(event.deltaX),
+        deltaY: Math.round(event.deltaY),
+      })
+    }
+    img.addEventListener('wheel', onWheel, { passive: false })
+    return () => img.removeEventListener('wheel', onWheel)
+  }, [activePageId, frame?.pageId])
+
+  const mouseButton = button => button === 2 ? 'right' : button === 1 ? 'middle' : 'left'
+
+  const onMouseDown = event => {
+    if (!activePageId) return
+    event.preventDefault()
+    stageRef.current?.focus()
+    const pt = normalizedPoint(event)
+    if (!pt) return
+    draggingRef.current = true
+    void sendInput({
+      action: 'mouse',
+      eventType: 'down',
+      pageId: activePageId,
+      nx: pt.nx,
+      ny: pt.ny,
+      button: mouseButton(event.button),
+    })
+  }
+
+  const onMouseUp = event => {
+    if (!activePageId) return
+    event.preventDefault()
+    draggingRef.current = false
+    const pt = normalizedPoint(event)
+    if (!pt) return
+    void sendInput({
+      action: 'mouse',
+      eventType: 'up',
+      pageId: activePageId,
+      nx: pt.nx,
+      ny: pt.ny,
+      button: mouseButton(event.button),
+    })
+  }
+
+  const onMouseMove = event => {
+    if (!activePageId || !draggingRef.current) return
+    const now = Date.now()
+    if (now - lastMoveRef.current < 45) return
+    lastMoveRef.current = now
+    const pt = normalizedPoint(event)
+    if (!pt) return
+    void sendInput({
+      action: 'mouse',
+      eventType: 'move',
+      pageId: activePageId,
+      nx: pt.nx,
+      ny: pt.ny,
+    })
+  }
+
+  const onDoubleClick = event => {
+    if (!activePageId) return
+    event.preventDefault()
+    const pt = normalizedPoint(event)
+    if (!pt) return
+    void sendInput({
+      action: 'mouse',
+      eventType: 'dblclick',
+      pageId: activePageId,
+      nx: pt.nx,
+      ny: pt.ny,
+      button: 'left',
+    })
+  }
+
+  const onContextMenu = event => {
+    event.preventDefault()
+  }
+
+  const onKeyDown = event => {
+    if (!activePageId || !focused) return
+    if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return
+    event.preventDefault()
+    const hasMod = event.ctrlKey || event.metaKey || event.altKey
+    if (!hasMod && event.key.length === 1) {
+      void sendInput({ action: 'key', pageId: activePageId, text: event.key })
+      return
+    }
+    const parts = []
+    if (event.ctrlKey) parts.push('Control')
+    if (event.metaKey) parts.push('Meta')
+    if (event.altKey) parts.push('Alt')
+    if (event.shiftKey && event.key.length > 1) parts.push('Shift')
+    const keyName = event.key === ' ' ? 'Space' : event.key
+    parts.push(keyName)
+    void sendInput({ action: 'key', pageId: activePageId, key: parts.join('+') })
+  }
+
+  const onNavigate = async event => {
+    event.preventDefault()
+    const targetUrl = urlInput.trim()
+    if (!activePageId || !targetUrl) return
+    navigatingRef.current = true
+    urlEditingRef.current = false
+    setUrlEditing(false)
+    urlInputRef.current?.blur()
+    try {
+      await sendInput({ action: 'navigate', pageId: activePageId, url: targetUrl }, true)
+    } finally {
+      navigatingRef.current = false
+    }
+  }
+
+  const tabLabel = page => {
+    if (page.title) return page.title
+    try {
+      const u = new URL(page.rawUrl || page.url)
+      return u.hostname || page.url
+    } catch {
+      return page.url || t('liveNewTab')
+    }
+  }
+
+  return <section className={`dsh-pw-stack${compact ? ' is-compact' : ''}`}>
+    {liveError && <div className="dsh-pw-error-banner" role="alert">
+      <Icons.alert />
+      <span>{liveError}</span>
+    </div>}
+
+    <section className={`dsh-pw-surface dsh-pw-live-card${compact ? ' is-compact' : ''}`}>
+      {/* Mini Tab Strip */}
+      <div className="dsh-pw-live-tabs">
+        <div className="dsh-pw-live-tab-list" role="tablist" aria-label={t('tabLive')}>
+          {pages.map(page => {
+            const isActive = page.id === activePageId
+            return <div key={page.id} className={`dsh-pw-live-tab${isActive ? ' is-active' : ''}`}>
+              <button
+                type="button"
+                className="dsh-pw-live-tab-btn"
+                title={page.rawUrl || page.url}
+                onClick={() => setSelectedPageId(page.id)}
+              >
+                <span className={`dsh-pw-dot dot-${isActive ? 'success' : 'neutral'}`} aria-hidden="true" />
+                <span>{tabLabel(page)}</span>
+              </button>
+              <button
+                type="button"
+                className="dsh-pw-live-tab-close"
+                aria-label={t('close')}
+                onClick={() => void sendInput({ action: 'close-tab', pageId: page.id }, true)}
+              >
+                <Icons.x />
+              </button>
+            </div>
+          })}
+          <button
+            type="button"
+            className="dsh-pw-icon-btn"
+            title={t('liveNewTab')}
+            aria-label={t('liveNewTab')}
+            disabled={busy}
+            onClick={() => void sendInput({ action: 'new-tab' }, true)}
+          >
+            <Icons.plus />
+          </button>
+        </div>
+
+        <span className={`dsh-pw-badge${frame ? ' is-active' : ''}`}>
+          <span className={`dsh-pw-dot dot-${focused ? 'warn' : frame ? 'success' : 'neutral'}`} aria-hidden="true" />
+          {focused ? t('liveTakeoverActive') : frame ? t('liveStreaming') : t('liveIdle')}
+        </span>
+      </div>
+
+      {/* Navigation Bar */}
+      <div className="dsh-pw-live-navbar">
+        <div className="dsh-pw-live-nav-btns">
+          <button type="button" className="dsh-pw-icon-btn" disabled={!activePageId || busy} title={t('liveBack')} aria-label={t('liveBack')} onClick={() => void sendInput({ action: 'back', pageId: activePageId })}>
+            <Icons.arrowLeft />
+          </button>
+          <button type="button" className="dsh-pw-icon-btn" disabled={!activePageId || busy} title={t('liveForward')} aria-label={t('liveForward')} onClick={() => void sendInput({ action: 'forward', pageId: activePageId })}>
+            <Icons.arrowRight />
+          </button>
+          <button type="button" className="dsh-pw-icon-btn" disabled={!activePageId || busy} title={t('liveReload')} aria-label={t('liveReload')} onClick={() => void sendInput({ action: 'reload', pageId: activePageId })}>
+            <Icons.refresh spinning={busy} />
+          </button>
+        </div>
+        <form className="dsh-pw-live-url-form" onSubmit={onNavigate}>
+          <input
+            ref={urlInputRef}
+            type="text"
+            className="dsh-pw-live-url-input is-mono"
+            disabled={!activePageId}
+            value={urlInput}
+            placeholder={t('liveUrlPlaceholder')}
+            onFocus={() => { urlEditingRef.current = true; setUrlEditing(true) }}
+            onBlur={() => { urlEditingRef.current = false; setUrlEditing(false) }}
+            onChange={event => setUrlInput(event.target.value)}
+          />
+        </form>
+      </div>
+
+      {/* Viewport Stage */}
+      {pages.length === 0 ? <div className="dsh-pw-live-empty">
+        <div className="dsh-pw-empty-icon"><Icons.monitor /></div>
+        <strong>{t('liveEmptyTitle')}</strong>
+        <p>{t('liveEmptyHint')}</p>
+        <button
+          type="button"
+          className="dsh-pw-btn dsh-pw-btn-primary"
+          disabled={busy}
+          onClick={() => void sendInput({ action: 'open-blank' }, true)}
+        >
+          <Icons.browser />
+          <span>{t(busy ? 'launchingDebugBrowser' : 'liveStartBrowser')}</span>
+        </button>
+      </div> : <div
+        ref={stageRef}
+        tabIndex={0}
+        className={`dsh-pw-live-stage${focused ? ' is-focused' : ''}`}
+        onFocus={() => setFocused(true)}
+        onBlur={() => { setFocused(false); draggingRef.current = false }}
+        onKeyDown={onKeyDown}
+      >
+        {frame?.data ? <img
+          ref={imgRef}
+          className="dsh-pw-live-frame"
+          src={`data:image/jpeg;base64,${frame.data}`}
+          alt={activePage?.title || t('tabLive')}
+          draggable={false}
+          onMouseDown={onMouseDown}
+          onMouseUp={onMouseUp}
+          onMouseMove={onMouseMove}
+          onDoubleClick={onDoubleClick}
+          onContextMenu={onContextMenu}
+        /> : <div className="dsh-pw-live-loading">
+          <Icons.refresh spinning />
+          <span>{streamReady ? t('liveWaitingFrame') : t('liveConnecting')}</span>
+        </div>}
+      </div>}
+
+      <footer className="dsh-pw-live-foot">
+        <span>{t('liveTakeoverHint')}</span>
+        {frame?.width && frame?.height && <code className="dsh-pw-live-dim">{frame.width} × {frame.height}</code>}
+      </footer>
+    </section>
+  </section>
 }
 
 /* ── Runbooks View ─────────────────────────────────────────────────────────── */

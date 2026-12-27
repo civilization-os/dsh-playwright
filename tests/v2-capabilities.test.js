@@ -1,9 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BrowserManager, computeAriaDelta } from '../src/browser.js'
+import { createWebHttpHandler } from '../src/web.js'
 import { defaults } from '../src/settings.js'
 import { launchTestBrowser } from './browser.helper.js'
 
@@ -236,4 +238,138 @@ test('aria refs auto-rebind by unique (role, name) after SPA DOM replacement and
     manager.act({ pageId, ref: ariaRef, action: 'click' }),
     /stale aria element reference.*button "Save Changes".*browser_snapshot/i,
   )
+})
+
+test('aria act inside iframe verifies expectedText in frame scope and records semantic trajectory without transient ref', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-pw-aria-iframe-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const browser = await launchTestBrowser()
+  if (!browser) return t.skip('no Chrome, Edge, or cached Chromium is available')
+  t.after(() => browser.close())
+
+  const page = await browser.newPage()
+  await page.setContent(`
+    <p>Outer page</p>
+    <iframe srcdoc="<button onclick=&quot;document.getElementById('res').textContent='Iframe Done'&quot;>Inner Go</button><span id='res'>Idle</span>"></iframe>
+  `)
+
+  const manager = new BrowserManager({ read: async () => defaults }, dir)
+  const pageId = manager.track(page)
+  manager.page = async () => page
+  manager.trajectories.set(pageId, { origin: 'https://example.com', path: '/', steps: [] })
+
+  const top = await manager.snapshot({ pageId, mode: 'aria' })
+  assert.equal(top.frames.length, 1)
+  const frameSnap = await manager.snapshot({ pageId, frameId: top.frames[0].frameId, mode: 'aria' })
+  const match = frameSnap.aria.match(/button "Inner Go" \[ref=([^\]]+)\]/)
+  assert.ok(match, `Expected inner button ref in:\n${frameSnap.aria}`)
+
+  const acted = await manager.act({
+    pageId,
+    ref: match[1],
+    action: 'click',
+    expectedText: 'Iframe Done',
+  })
+  assert.equal(acted.ok, true)
+  assert.equal(acted.expectedText, 'Iframe Done')
+  assert.ok(acted.delta?.added?.some(line => line.includes('Iframe Done')))
+
+  const step = manager.trajectory(pageId).steps.at(-1)
+  assert.equal(step.type, 'act')
+  assert.equal(step.role, 'button')
+  assert.equal(step.name, 'Inner Go')
+  assert.equal(Object.hasOwn(step, 'ref'), false, 'Runbook trajectory must not store transient ref IDs')
+})
+
+test('live screencast streams JPEG frames, SSE endpoint delivers meta/frame, and liveInput forwards mouse/key', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-pw-live-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const browser = await launchTestBrowser()
+  if (!browser) return t.skip('no Chrome, Edge, or cached Chromium is available')
+  t.after(() => browser.close())
+
+  const page = await browser.newPage()
+  await page.setViewportSize({ width: 800, height: 600 })
+  await page.setContent(`
+    <style>body{margin:0;padding:0}</style>
+    <button id="live-btn" style="position:fixed;left:40px;top:40px;width:160px;height:60px;" onclick="this.textContent='Clicked Live'">Press</button>
+    <input id="live-input" style="position:fixed;left:40px;top:140px;width:240px;height:40px;" />
+  `)
+
+  const manager = new BrowserManager({ read: async () => defaults }, dir)
+  manager.context = page.context()
+  const pageId = manager.track(page)
+
+  // 1. Direct attachScreencast emits real base64 JPEG frames
+  const frames = []
+  const cast = await manager.attachScreencast(pageId, frame => frames.push(frame))
+  assert.ok(cast)
+  assert.equal(cast.pageId, pageId)
+  assert.ok(frames.length >= 1, 'Expected immediate initial JPEG frame from attachScreencast')
+  assert.ok(frames[0].data.length > 100)
+  await cast.stop()
+
+  // 2. liveInput forwards mouse click and keyboard typing accurately
+  // Button center is (120, 70) in 800x600 => nx=120/799, ny=70/599
+  await manager.liveInput({ action: 'mouse', eventType: 'down', pageId, nx: 120 / 799, ny: 70 / 599, button: 'left' })
+  await manager.liveInput({ action: 'mouse', eventType: 'up', pageId, nx: 120 / 799, ny: 70 / 599, button: 'left' })
+  assert.equal(await page.locator('#live-btn').textContent(), 'Clicked Live')
+
+  // Focus input at (120, 160) and type text
+  await manager.liveInput({ action: 'mouse', eventType: 'click', pageId, nx: 120 / 799, ny: 160 / 599, button: 'left' })
+  await manager.liveInput({ action: 'key', pageId, text: 'hello' })
+  assert.equal(await page.locator('#live-input').inputValue(), 'hello')
+
+  // 3. SSE endpoint GET /playwright-browser/live/stream streams meta + frame and cleans up on close
+  const httpHandler = createWebHttpHandler({ read: async () => defaults }, manager, { catalog: async () => [] })
+  const req = new EventEmitter()
+  req.method = 'GET'
+  req.url = `/playwright-browser/live/stream?pageId=${pageId}`
+  const res = new EventEmitter()
+  const written = []
+  res.writableEnded = false
+  res.writeHead = () => {}
+  res.write = chunk => { written.push(String(chunk)) }
+  res.end = () => { res.writableEnded = true }
+
+  await httpHandler(req, res)
+  await new Promise(resolve => setTimeout(resolve, 150))
+  req.emit('close')
+  await new Promise(resolve => setTimeout(resolve, 50))
+
+  const joined = written.join('')
+  assert.match(joined, /event: meta/)
+  assert.match(joined, /event: frame/)
+})
+
+test('browser_act saves triggered downloads to disk and renders action highlight overlay', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-pw-dl-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const browser = await launchTestBrowser()
+  if (!browser) return t.skip('no Chrome, Edge, or cached Chromium is available')
+  t.after(() => browser.close())
+
+  const page = await browser.newPage({ acceptDownloads: true })
+  await page.setContent(`
+    <a id="dl" download="report.txt" href="data:text/plain;charset=utf-8,hello-download">Download Report</a>
+  `)
+
+  const manager = new BrowserManager({ read: async () => ({ ...defaults, visualHighlight: true }) }, dir)
+  const pageId = manager.track(page)
+  manager.page = async () => page
+
+  const snap = await manager.snapshot({ pageId, mode: 'aria' })
+  const ref = snap.aria.match(/link "Download Report" \[ref=([^\]]+)\]/)?.[1]
+  assert.ok(ref)
+
+  const acted = await manager.act({ pageId, ref, action: 'click' })
+  assert.equal(acted.ok, true)
+  assert.equal(acted.downloads.length, 1)
+  assert.equal(acted.downloads[0].suggestedFilename, 'report.txt')
+  assert.equal(acted.downloads[0].state, 'saved')
+  assert.ok(acted.downloads[0].path)
+  assert.equal(await readFile(acted.downloads[0].path, 'utf8'), 'hello-download')
+
+  const hasHighlightStyle = await page.evaluate(() => Boolean(document.getElementById('dsh-action-highlight-style')))
+  assert.equal(hasHighlightStyle, true, 'Expected action highlight stylesheet to be injected when visualHighlight is enabled')
 })

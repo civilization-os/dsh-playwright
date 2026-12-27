@@ -102,14 +102,19 @@ export function projectSnapshot(root, options) {
     const section = closestDeep(element, 'section,form,[role="dialog"]')
     return regionName(section)
   }
-  const candidateElements = within('label,legend,th,td,dt,p,span,div,strong,b,small,h1,h2,h3,h4,h5,h6')
-    .filter(element => visible(element) && !element.matches('[aria-hidden="true"]'))
-    .filter(element => {
-      const value = text(element)
-      if (!value || value.length > 160) return false
-      const controls = element.querySelectorAll('input,textarea,select,[contenteditable="true"]')
-      return controls.length === 0
-    })
+  let candidateElementsCache
+  const getCandidateElements = () => {
+    if (candidateElementsCache) return candidateElementsCache
+    candidateElementsCache = within('label,legend,th,td,dt,p,span,div,strong,b,small,h1,h2,h3,h4,h5,h6')
+      .filter(element => visible(element) && !element.matches('[aria-hidden="true"]'))
+      .filter(element => {
+        const value = text(element)
+        if (!value || value.length > 160) return false
+        const controls = element.querySelectorAll('input,textarea,select,[contenteditable="true"]')
+        return controls.length === 0
+      })
+    return candidateElementsCache
+  }
   /**
    * Placeholder or title values that carry no field meaning. They are real page text, but they
    * must never be reported as the field name and must never stop contextual inference.
@@ -242,7 +247,7 @@ export function projectSnapshot(root, options) {
     const target = element.getBoundingClientRect()
     const targetX = target.left + target.width / 2
     const targetY = target.top + target.height / 2
-    for (const candidate of candidateElements) {
+    for (const candidate of getCandidateElements()) {
       if (candidate.contains(element) || element.contains(candidate)) continue
       // A region name is evidence for the group, never for the field.
       if (isRegionNameFor(candidate, element)) continue

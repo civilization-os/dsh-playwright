@@ -513,3 +513,42 @@ test('executeVisualAct keeps normalized_1000 viewport-relative in auto mode and 
   })
   assert.deepEqual(wheelCalls, [[240, 0]])
 })
+
+test('visual tools strip query strings and fragments from returned URLs', async () => {
+  const fakePage = {
+    url: () => 'https://app.example.com/dashboard?access_token=secret123#frag',
+    title: async () => 'Dashboard',
+    viewportSize: () => ({ width: 1000, height: 800 }),
+    evaluate: async () => ({
+      viewportWidth: 1000,
+      viewportHeight: 800,
+      scrollX: 0,
+      scrollY: 0,
+      documentWidth: 1000,
+      documentHeight: 800,
+    }),
+    mouse: {
+      move: async () => {},
+      click: async () => {},
+    },
+    screenshot: async () => Buffer.from('fake-png'),
+  }
+
+  const actRes = await executeVisualAct(fakePage, {
+    action: 'click',
+    x: 100,
+    y: 100,
+    highlight: false,
+  })
+  assert.equal(actRes.url, 'https://app.example.com/dashboard')
+  assert.equal(actRes.url.includes('secret123'), false)
+
+  const testDir = join(tmpdir(), `pw-vis-safeurl-${Date.now()}`)
+  try {
+    const shotRes = await captureVisualScreenshot(fakePage, testDir, { grid: false, som: false })
+    assert.equal(shotRes.url, 'https://app.example.com/dashboard')
+    assert.equal(shotRes.url.includes('secret123'), false)
+  } finally {
+    await rm(testDir, { recursive: true, force: true }).catch(() => {})
+  }
+})

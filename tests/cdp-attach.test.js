@@ -7,7 +7,9 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import { validateSettings, defaults, discoverBrowsers } from '../src/settings.js'
 import { BrowserManager, probeCdpHttp } from '../src/browser.js'
-import { createWebHandler } from '../src/web.js'
+import { createWebHandler, createWebHttpHandler } from '../src/web.js'
+import { BrowserController } from '../src/client/controller.js'
+import { Readable } from 'node:stream'
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -158,4 +160,70 @@ test('status(true) surfaces probeError on unreachable CDP endpoint and launch-cd
   assert.equal(res.value.launch, 'available')
   assert.equal(settingsData.connectionMode, 'cdp')
   assert.equal(settingsData.cdpEndpoint, 'http://127.0.0.1:9333')
+})
+
+test('createWebHttpHandler omits wildcard CORS and rejects bodies over 2 MiB with 413', async () => {
+  const httpHandler = createWebHttpHandler(
+    { read: async () => defaults, write: async () => {} },
+    { status: async () => ({ launch: 'unchecked' }), dispose: async () => {} },
+    { catalog: async () => [] },
+  )
+
+  // 1. OPTIONS must not return wildcard CORS
+  let optStatus, optHeaders
+  await httpHandler(
+    { method: 'OPTIONS', url: '/playwright-browser/status' },
+    { writeHead(s, h) { optStatus = s; optHeaders = h }, end() {} },
+  )
+  assert.equal(optStatus, 204)
+  assert.equal(optHeaders?.['access-control-allow-origin'], undefined)
+
+  // 2. Oversized payload (> 2 MiB) returns 413
+  const big = Buffer.alloc(2 * 1024 * 1024 + 128, 'a')
+  const req = Readable.from([big])
+  req.method = 'POST'
+  req.url = '/playwright-browser/save'
+  let postStatus, postBody = ''
+  await httpHandler(req, {
+    writeHead(s) { postStatus = s },
+    end(chunk) { postBody += chunk || '' },
+  })
+  assert.equal(postStatus, 413)
+  assert.match(postBody, /2 MiB/)
+})
+
+test('BrowserController preserves backend error messages and clears stale probeError', async () => {
+  const responses = [
+    { ok: false, error: { message: 'Debug browser exited early (code=1)' } },
+    { ok: true, value: { launch: 'failed', probeError: 'connect ECONNREFUSED 127.0.0.1:9222' } },
+    { ok: true, value: { launch: 'available' } },
+  ]
+  const controller = new BrowserController(async () => responses.shift())
+
+  assert.equal(await controller.request('launch-cdp', { port: 9222 }), false)
+  assert.equal(controller.state.error, 'Debug browser exited early (code=1)')
+
+  assert.equal(await controller.request('probe'), true)
+  assert.equal(controller.state.probeError, 'connect ECONNREFUSED 127.0.0.1:9222')
+
+  assert.equal(await controller.request('probe'), true)
+  assert.equal(controller.state.launch, 'available')
+  assert.equal(controller.state.probeError, '')
+  controller.dispose()
+})
+
+test('createWebHandler strips ANSI escape sequences from rejected error messages', async () => {
+  const handler = createWebHandler(
+    { read: async () => defaults, write: async () => {} },
+    {
+      liveInput: async () => { throw new Error('\u001b[2mCall log:\u001b[22m ECONNREFUSED 127.0.0.1:9222') },
+      status: async () => ({ launch: 'unchecked' }),
+    },
+    { catalog: async () => [] },
+  )
+  const res = await handler('live-input', { action: 'open-blank' })
+  assert.equal(res.ok, false)
+  assert.equal(res.error.message.includes('\u001b'), false)
+  assert.equal(res.error.message.includes('[2m'), false)
+  assert.match(res.error.message, /ECONNREFUSED/)
 })

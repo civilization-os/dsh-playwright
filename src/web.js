@@ -46,6 +46,16 @@ export function createWebHandler(settings, browser, runbooks) {
         signal?.throwIfAborted()
         return { ok: true, value }
       }
+      if (endpoint === 'live-pages') {
+        const value = await browser.listLivePages()
+        signal?.throwIfAborted()
+        return { ok: true, value }
+      }
+      if (endpoint === 'live-input') {
+        const value = await browser.liveInput(payload)
+        signal?.throwIfAborted()
+        return { ok: true, value }
+      }
       if (endpoint === 'save') {
         const validated = validateSettings(settingsSchema(payload))
         signal?.throwIfAborted()
@@ -85,10 +95,14 @@ export function createWebHandler(settings, browser, runbooks) {
       throw new Error('Unknown operation.')
     } catch (error) {
       const aborted = signal?.aborted || error?.name === 'AbortError'
-      return { ok: false, error: { code: aborted ? 'playwright/aborted' : 'playwright/rejected', message: aborted ? 'Browser operation was cancelled.' : String(error?.message || 'Browser operation failed.').slice(0, 500), details: {} } }
+      const rawMsg = stripAnsi(error?.message || 'Browser operation failed.').trim().replace(/\s+/g, ' ')
+      return { ok: false, error: { code: aborted ? 'playwright/aborted' : 'playwright/rejected', message: aborted ? 'Browser operation was cancelled.' : rawMsg.slice(0, 500), details: {} } }
     }
   }
 }
+
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+function stripAnsi(value) { return String(value || '').replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '') }
 
 /** HTTP server route handler that satisfies DSH WebServer and RPC envelope protocols. */
 export function createWebHttpHandler(settings, browser, runbooks) {
@@ -96,19 +110,21 @@ export function createWebHttpHandler(settings, browser, runbooks) {
   return async (req, res) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
-        'access-control-allow-origin': '*',
-        'access-control-allow-methods': 'POST, OPTIONS',
-        'access-control-allow-headers': 'content-type, *',
+        'allow': 'GET, POST, OPTIONS',
       })
       res.end()
       return
+    }
+    const parsedUrl = new URL(req.url ?? '/', 'http://dsh.internal')
+    const pathname = parsedUrl.pathname
+    if (req.method === 'GET' && pathname === '/playwright-browser/live/stream') {
+      return handleLiveStream(req, res, browser, parsedUrl.searchParams.get('pageId') || undefined)
     }
     if (req.method !== 'POST') {
       res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, error: { message: 'Method Not Allowed' } }))
       return
     }
-    const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
     const endpoint = pathname.startsWith('/playwright-browser/') ? pathname.slice('/playwright-browser/'.length)
       : pathname === '/playwright-browser' ? 'status' : undefined
     if (!endpoint) {
@@ -117,14 +133,25 @@ export function createWebHttpHandler(settings, browser, runbooks) {
       return
     }
 
-    let raw = ''
+    const chunks = []
+    let totalBytes = 0
     try {
-      for await (const chunk of req) raw += chunk.toString('utf8')
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        totalBytes += buf.length
+        if (totalBytes > MAX_HTTP_BODY_BYTES) {
+          res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: false, error: { message: 'Request body exceeds 2 MiB limit.' } }))
+          return
+        }
+        chunks.push(buf)
+      }
     } catch {
       res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ ok: false, error: { message: 'Failed to read request body.' } }))
       return
     }
+    const raw = Buffer.concat(chunks).toString('utf8')
 
     let body = {}
     if (raw.trim()) {
@@ -153,4 +180,101 @@ export function createWebHttpHandler(settings, browser, runbooks) {
     })
     res.end(data)
   }
+}
+
+async function handleLiveStream(req, res, browser, requestedPageId) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'connection': 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  res.flushHeaders?.()
+
+  let closed = false
+  let activeCast = null
+  let lastMetaJson = ''
+
+  const sendEvent = (event, payload) => {
+    if (closed || res.writableEnded) return
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    } catch {
+      void cleanup()
+    }
+  }
+
+  const syncStream = async () => {
+    if (closed) return
+    try {
+      const live = await browser.listLivePages()
+      const desiredId = (requestedPageId && live.pages.some(p => p.id === requestedPageId))
+        ? requestedPageId
+        : live.pages[0]?.id
+      const currentMeta = {
+        active: live.active,
+        pageId: desiredId || '',
+        pages: live.pages,
+      }
+      const metaJson = JSON.stringify(currentMeta)
+      if (metaJson !== lastMetaJson) {
+        lastMetaJson = metaJson
+        sendEvent('meta', currentMeta)
+      }
+
+      if (!desiredId) {
+        if (activeCast) {
+          const prev = activeCast
+          activeCast = null
+          await prev.stop().catch(() => {})
+        }
+        return
+      }
+
+      if (activeCast && activeCast.pageId === desiredId) return
+      if (activeCast) {
+        const prev = activeCast
+        activeCast = null
+        await prev.stop().catch(() => {})
+      }
+      const next = await browser.attachScreencast(desiredId, frame => {
+        sendEvent('frame', frame)
+      })
+      if (closed) {
+        await next?.stop?.().catch(() => {})
+        return
+      }
+      activeCast = next
+    } catch (err) {
+      sendEvent('error', { message: stripAnsi(err?.message || 'Screencast unavailable').trim().slice(0, 300) })
+    }
+  }
+
+  const pollTimer = setInterval(() => {
+    if (!closed) void syncStream()
+  }, 1500)
+  const heartbeatTimer = setInterval(() => {
+    if (!closed && !res.writableEnded) {
+      try { res.write(': ping\n\n') } catch { void cleanup() }
+    }
+  }, 15000)
+
+  const cleanup = async () => {
+    if (closed) return
+    closed = true
+    clearInterval(pollTimer)
+    clearInterval(heartbeatTimer)
+    if (activeCast) {
+      const prev = activeCast
+      activeCast = null
+      await prev.stop().catch(() => {})
+    }
+    if (!res.writableEnded) {
+      try { res.end() } catch {}
+    }
+  }
+
+  req.on?.('close', () => { void cleanup() })
+  res.on?.('close', () => { void cleanup() })
+  await syncStream()
 }

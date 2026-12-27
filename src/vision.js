@@ -140,6 +140,92 @@ export async function highlightPoint(page, x, y, durationMs = 800) {
 }
 
 /**
+ * 在页面目标元素包围盒上短暂渲染高亮框与动作标签（供 browser_act 全动作可视化观测）
+ */
+export async function highlightBox(page, box, actionLabel = 'act', durationMs = 750) {
+  if (!box || !(box.width > 0) || !(box.height > 0)) return
+  try {
+    await page.evaluate(({ box, actionLabel, durationMs }) => {
+      const styleId = 'dsh-action-highlight-style'
+      if (!document.getElementById(styleId)) {
+        const style = document.createElement('style')
+        style.id = styleId
+        style.textContent = `
+          @keyframes dshActBoxFade {
+            0% { opacity: 0; transform: scale(1.04); }
+            15% { opacity: 1; transform: scale(1); }
+            75% { opacity: 0.92; transform: scale(1); }
+            100% { opacity: 0; transform: scale(0.99); }
+          }
+          .dsh-act-box {
+            position: fixed;
+            pointer-events: none;
+            z-index: 2147483647;
+            border: 2px solid #2563eb;
+            background: rgba(37, 99, 235, 0.14);
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22), 0 4px 14px rgba(37, 99, 235, 0.28);
+            border-radius: 6px;
+            box-sizing: border-box;
+            animation: dshActBoxFade ${durationMs}ms ease-out forwards;
+          }
+          .dsh-act-badge {
+            position: absolute;
+            top: -20px;
+            left: -2px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            background: #2563eb;
+            color: #ffffff;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            line-height: 16px;
+            text-transform: uppercase;
+            white-space: nowrap;
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+          }
+        `
+        document.head?.appendChild(style)
+      }
+
+      const overlay = document.createElement('div')
+      overlay.className = 'dsh-act-box'
+      overlay.style.left = `${Math.max(0, box.x - 2)}px`
+      overlay.style.top = `${Math.max(0, box.y - 2)}px`
+      overlay.style.width = `${box.width + 4}px`
+      overlay.style.height = `${box.height + 4}px`
+
+      const badge = document.createElement('span')
+      badge.className = 'dsh-act-badge'
+      badge.textContent = String(actionLabel || 'act').slice(0, 16)
+      if (box.y < 24) {
+        badge.style.top = '2px'
+        badge.style.left = '2px'
+      }
+      overlay.appendChild(badge)
+      document.body?.appendChild(overlay)
+
+      setTimeout(() => overlay.remove(), durationMs)
+    }, { box, actionLabel, durationMs })
+  } catch {
+    // 忽略页面跳转或环境已断开
+  }
+}
+
+export async function highlightTarget(page, target, actionLabel = 'act', durationMs = 750) {
+  if (!page || !target || typeof target.boundingBox !== 'function') return
+  try {
+    const box = await target.boundingBox({ timeout: 250 }).catch(() => null)
+    if (box) {
+      await highlightBox(page, box, actionLabel, durationMs)
+    }
+  } catch {
+    // 忽略跨域或已销毁句柄
+  }
+}
+
+/**
  * 注入半透明坐标网格，极大降低视觉模型 (VLM) 估算坐标时的漂移与幻觉
  */
 export async function injectCoordinateGrid(page, gridType = 'pixel', interval, isFullPage = false, fullDimensions = null) {
@@ -540,11 +626,11 @@ export async function executeVisualAct(page, options = {}) {
       await page.waitForURL(expectedUrl, { timeout: timeoutMs })
       urlVerified = true
     } catch {
-      throw new Error(`Visual action executed, but expectedUrl "${expectedUrl}" was not reached within ${timeoutMs}ms. Current: ${page.url()}`)
+      throw new Error(`Visual action executed, but expectedUrl "${expectedUrl}" was not reached within ${timeoutMs}ms. Current: ${safeUrl(page.url())}`)
     }
   }
 
-  const currentUrl = page.url()
+  const currentUrl = safeUrl(page.url())
   const title = await page.title().catch(() => '')
 
   return {
@@ -572,9 +658,18 @@ export async function executeVisualAct(page, options = {}) {
     documentDimensions: { width: pageMetrics.documentWidth, height: pageMetrics.documentHeight },
     url: currentUrl,
     title,
-    urlChanged: currentUrl !== currentUrlBefore,
+    urlChanged: currentUrl !== safeUrl(currentUrlBefore),
     textVerified,
     urlVerified,
+  }
+}
+
+function safeUrl(value) {
+  try {
+    const url = new URL(value)
+    return ['http:', 'https:'].includes(url.protocol) ? `${url.origin}${url.pathname}` : url.protocol
+  } catch {
+    return ''
   }
 }
 
@@ -586,7 +681,7 @@ export async function executeVisualAct(page, options = {}) {
  * - 直接返回 base64 便于多模态大模型直接感知
  * - 自动落盘与返回文件路径
  */
-async function pruneOldFiles(dir, maxFiles = 80) {
+export async function pruneOldFiles(dir, maxFiles = 80) {
   try {
     const names = await readdir(dir)
     if (names.length <= maxFiles) return
@@ -686,7 +781,7 @@ export async function captureVisualScreenshot(page, homeDir, options = {}) {
       gridEnabled: Boolean(grid),
       somEnabled: Boolean(som),
       marks: som ? marks : undefined,
-      url: page.url(),
+      url: safeUrl(page.url()),
     }
   } finally {
     if (grid) {
@@ -990,6 +1085,8 @@ export class VisionGrounder {
       key,
     } = options
 
+    const effectiveTimeoutMs = Number(configured?.timeoutMs) || 10000
+
     // 情况 A：调用方已直接给出 x, y 坐标，直接点击
     if (x != null && y != null) {
       const result = await executeVisualAct(page, {
@@ -1002,6 +1099,7 @@ export class VisionGrounder {
         text,
         key,
         highlight,
+        timeoutMs: effectiveTimeoutMs,
       })
       return {
         groundedBy: 'direct_coordinates',
@@ -1050,6 +1148,7 @@ export class VisionGrounder {
         text,
         key,
         highlight,
+        timeoutMs: effectiveTimeoutMs,
       })
       return {
         groundedBy: 'som_mark',
@@ -1080,6 +1179,9 @@ export class VisionGrounder {
         quality: 80,
         returnBase64: true,
       })
+      if (som && shot.marks && options.pageId) {
+        this.saveMarks(options.pageId, shot.marks, false, page.url())
+      }
 
       const prompt = `You are a GUI visual grounding agent. Locate the target element: "${description}" in the web screenshot. Return the target center coordinates as JSON: {"x": <number>, "y": <number>}. The image dimensions are ${shot.width}x${shot.height} pixels.`
 
@@ -1116,14 +1218,18 @@ export class VisionGrounder {
           const reply = body.choices?.[0]?.message?.content || ''
           const coords = parseVisionCoordinates(reply, shot.marks || [])
           if (coords) {
+            const resolvedCoordType = coords.source?.startsWith('som_mark')
+              ? 'pixel'
+              : (coordinateType || 'auto')
             const actResult = await executeVisualAct(page, {
               action,
               x: coords.x,
               y: coords.y,
-              coordinateType: 'pixel',
+              coordinateType: resolvedCoordType,
               text,
               key,
               highlight,
+              timeoutMs: effectiveTimeoutMs,
             })
             return {
               groundedBy: 'vision_model',
@@ -1156,6 +1262,7 @@ export class VisionGrounder {
         text,
         key,
         highlight,
+        timeoutMs: effectiveTimeoutMs,
       })
       return {
         groundedBy: 'dom_visual_rect',

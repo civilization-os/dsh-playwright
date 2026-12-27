@@ -13,7 +13,9 @@ import {
   VisionGrounder,
   parseVisionCoordinates,
   highlightPoint,
+  highlightTarget,
   findVisualElementByDescription,
+  pruneOldFiles,
 } from './vision.js'
 
 const MAX_REFS = 500
@@ -129,7 +131,7 @@ export class BrowserManager {
     this.settings = settings; this.home = home; this.pages = new Map(); this.refs = new Map(); this.trajectories = new Map()
     this.frames = new Map(); this.frameIds = new WeakMap(); this.dialogs = []; this.downloads = []; this.lifecycleEpoch = 0; this.discover = discoverBrowsers
     this.networkEntries = new Map(); this.networkRequests = new WeakMap(); this.routes = new Map()
-    this.consoleEntries = new Map(); this.refSeq = new Map(); this.globalRefSeq = 0; this.latestSnapshotMode = new Map()
+    this.consoleEntries = new Map(); this.globalRefSeq = 0; this.latestSnapshotMode = new Map()
     this.ariaRefMeta = new Map()
     this.snapshots = new Map(); this.currentViewport = undefined
     this.cdpBrowser = undefined; this.isAttached = false
@@ -261,6 +263,7 @@ export class BrowserManager {
     proc.unref()
 
     const deadline = Date.now() + 20_000
+    let lastError = existing.error || 'no response'
     while (Date.now() < deadline) {
       if (spawnError) {
         throw new Error(`Failed to spawn debug browser (${selected.path}): ${spawnError.message}`)
@@ -277,6 +280,7 @@ export class BrowserManager {
           wsEndpoint: checked.info?.webSocketDebuggerUrl,
         }
       }
+      if (checked.error) lastError = checked.error
       const activePort = await readDevToolsActivePort(profileDir)
       if (activePort && activePort.port !== parsedPort) {
         const altEndpoint = `http://127.0.0.1:${activePort.port}`
@@ -311,7 +315,7 @@ export class BrowserManager {
       }
       await new Promise(resolve => setTimeout(resolve, 250))
     }
-    throw new Error(`Timed out waiting for debug browser at ${endpoint} after 20s. Last probe error: ${existing.error || 'no response'}.`)
+    throw new Error(`Timed out waiting for debug browser at ${endpoint} after 20s. Last probe error: ${lastError}.`)
   }
   async ensureContext() {
     if (this.context) return this.context
@@ -322,7 +326,14 @@ export class BrowserManager {
       if (configured.connectionMode === 'cdp') {
         const endpoint = String(configured.cdpEndpoint || '').trim()
         if (!endpoint) throw new Error('CDP endpoint URL is required when connectionMode is "cdp".')
-        const cdpBrowser = await chromium.connectOverCDP(endpoint, { timeout: configured.timeoutMs })
+        let connectTarget = endpoint
+        if (/^https?:/i.test(endpoint)) {
+          const httpCheck = await probeCdpHttp(endpoint, Math.min(configured.timeoutMs || 10000, 3000))
+          if (httpCheck.ok) {
+            connectTarget = httpCheck.info?.webSocketDebuggerUrl || httpCheck.endpoint || endpoint
+          }
+        }
+        const cdpBrowser = await chromium.connectOverCDP(connectTarget, { timeout: configured.timeoutMs })
         if (epoch !== this.lifecycleEpoch) {
           await cdpBrowser.close().catch(() => {})
           throw new Error('Browser attach was cancelled by shutdown.')
@@ -365,7 +376,31 @@ export class BrowserManager {
     for (const frame of page.frames()) this.trackFrame(id, frame)
     page.on('frameattached', frame => this.trackFrame(id, frame)); page.on('framenavigated', frame => this.bumpFrame(id, frame)); page.on('framedetached', frame => this.dropFrame(frame))
     page.on('dialog', dialog => { this.dialogs.push({ pageId: id, type: dialog.type(), message: cleanText(dialog.message(), 500), defaultValuePresent: Boolean(dialog.defaultValue()) }); if (this.dialogs.length > 50) this.dialogs.shift(); void dialog.dismiss().catch(() => {}) })
-    page.on('download', download => { this.downloads.push({ pageId: id, suggestedFilename: cleanText(download.suggestedFilename(), 240) }); if (this.downloads.length > 50) this.downloads.shift() })
+    page.on('download', download => {
+      const suggestedFilename = cleanText(download.suggestedFilename(), 240)
+      const entry = { pageId: id, suggestedFilename, state: 'saving' }
+      this.downloads.push(entry)
+      if (this.downloads.length > 50) this.downloads.shift()
+      if (typeof download.saveAs === 'function') {
+        const downloadsDir = join(this.home || join(tmpdir(), 'dsh-playwright'), 'downloads')
+        const safeName = (suggestedFilename || 'download.bin').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        const savePath = join(downloadsDir, `${Date.now()}-${randomUUID().slice(0, 6)}-${safeName}`)
+        entry._savePromise = (async () => {
+          try {
+            await mkdir(downloadsDir, { recursive: true })
+            await download.saveAs(savePath)
+            entry.path = savePath
+            entry.state = 'saved'
+            void pruneOldFiles(downloadsDir, 80)
+          } catch (err) {
+            entry.state = 'failed'
+            entry.error = cleanText(err?.message, 200)
+          }
+        })()
+      } else {
+        entry.state = 'captured'
+      }
+    })
     page.on('console', msg => this.trackConsole(id, msg))
     page.on('pageerror', error => this.trackPageError(id, error))
     page.on('request', request => this.trackRequest(id, request))
@@ -495,6 +530,7 @@ export class BrowserManager {
         createdAt: Date.now(),
       }
       await writeFile(defaultDiskPath, JSON.stringify(fullAriaRecord, null, 2), 'utf8')
+      void pruneOldFiles(snapshotDir, 80)
       let actualSavePath = defaultDiskPath
       if (savePath) {
         actualSavePath = resolveDownloadPath(savePath, snapshotDir, 'application/json', generatedSnapshotId)
@@ -564,6 +600,7 @@ export class BrowserManager {
     }
 
     await writeFile(defaultDiskPath, JSON.stringify(fullSnapshotRecord, null, 2), 'utf8')
+    void pruneOldFiles(snapshotDir, 80)
     let actualSavePath = defaultDiskPath
 
     if (savePath) {
@@ -704,33 +741,33 @@ export class BrowserManager {
   }
   async resolveAriaLocator(page, pageId, ref) {
     const rawRef = String(ref)
+    const meta = this.ariaRefMeta.get(pageId)?.get(rawRef)
+    const frameEntry = meta?.frameId ? this.frames.get(meta.frameId) : undefined
+    const scope = (frameEntry && frameEntry.pageId === pageId && !frameEntry.frame.isDetached())
+      ? frameEntry.frame
+      : page
     const direct = page.getByRef(rawRef)
     const directCount = await direct.count().catch(() => 0)
     if (directCount >= 1) {
-      return { locator: direct, rebound: false, meta: this.ariaRefMeta.get(pageId)?.get(rawRef) }
+      return { locator: direct, rebound: false, meta, scope }
     }
-    const meta = this.ariaRefMeta.get(pageId)?.get(rawRef)
-    if (meta && meta.role && meta.name && typeof page.getByRole === 'function') {
-      const frameEntry = meta.frameId ? this.frames.get(meta.frameId) : undefined
-      const scope = (frameEntry && frameEntry.pageId === pageId && !frameEntry.frame.isDetached())
-        ? frameEntry.frame
-        : page
+    if (meta && meta.role && meta.name && typeof scope.getByRole === 'function') {
       try {
         const candidate = scope.getByRole(meta.role, { name: meta.name, exact: true })
         const count = await candidate.count().catch(() => 0)
         if (count === 1) {
-          return { locator: candidate, rebound: true, meta }
+          return { locator: candidate, rebound: true, meta, scope }
         }
       } catch {}
     }
     const hint = meta ? ` (${meta.role}${meta.name ? ` "${meta.name}"` : ''})` : ''
     throw new Error(`Unknown or stale aria element reference "${rawRef}"${hint}. Run browser_snapshot(mode: "aria") to refresh refs.`)
   }
-  async captureAriaSnapshotText(page, pageId) {
-    if (typeof page?.ariaSnapshot !== 'function') return undefined
+  async captureAriaSnapshotText(target, pageId, frameId) {
+    if (typeof target?.ariaSnapshot !== 'function') return undefined
     try {
-      const text = await page.ariaSnapshot({ mode: 'ai', timeout: 2000 })
-      if (pageId && text) this.recordAriaRefMeta(pageId, text)
+      const text = await target.ariaSnapshot({ mode: 'ai', timeout: 2000 })
+      if (pageId && text) this.recordAriaRefMeta(pageId, text, frameId)
       return text
     } catch {
       return undefined
@@ -775,13 +812,19 @@ export class BrowserManager {
         throw new Error(`browser_act ${action} requires value.`)
       }
       const uploadFiles = normalizeUploadFiles(action, files, value)
-      const { locator, rebound } = await this.resolveAriaLocator(page, pageId, ref)
-      const expectedLocator = expectedText ? page.getByText(expectedText).first() : undefined
+      const { locator, rebound, meta, scope } = await this.resolveAriaLocator(page, pageId, ref)
+      const expectedScope = scope || page
+      const ariaScope = (scope && typeof scope.ariaSnapshot === 'function') ? scope : page
+      const ariaFrameId = meta?.frameId
+      const expectedLocator = expectedText ? expectedScope.getByText(expectedText).first() : undefined
       if (expectedLocator && await expectedLocator.isVisible().catch(() => false)) {
         throw new Error('expectedText was already visible before the action.')
       }
       const before = { pageIds: new Set(this.pages.keys()), dialogs: this.dialogs.length, downloads: this.downloads.length, url: safeUrl(page.url()) }
-      const beforeAria = includeDelta ? await this.captureAriaSnapshotText(page, pageId) : undefined
+      const beforeAria = includeDelta ? await this.captureAriaSnapshotText(ariaScope, pageId, ariaFrameId) : undefined
+      if (configured.visualHighlight !== false) {
+        await highlightTarget(page, locator, action)
+      }
 
       if (action === 'click') await locator.click({ timeout: configured.timeoutMs })
       else if (action === 'fill') await locator.fill(value, { timeout: configured.timeoutMs })
@@ -794,13 +837,14 @@ export class BrowserManager {
       if (expectedLocator) await expectedLocator.waitFor({ state: 'visible', timeout: configured.timeoutMs })
       if (expectedUrl) await page.waitForURL(expectedUrl, { timeout: configured.timeoutMs })
       if (includeDelta && beforeAria !== undefined) await waitBrieflyForDomSettle(page, before.url, action)
-      const afterAria = includeDelta && beforeAria !== undefined ? await this.captureAriaSnapshotText(page, pageId) : undefined
+      const afterAria = includeDelta && beforeAria !== undefined ? await this.captureAriaSnapshotText(ariaScope, pageId, ariaFrameId) : undefined
       const delta = computeAriaDelta(beforeAria, afterAria)
       const popupPageIds = [...this.pages.keys()].filter(id => !before.pageIds.has(id))
       const dialogs = this.dialogs.slice(before.dialogs).filter(item => item.pageId === pageId)
-      const downloads = this.downloads.slice(before.downloads).filter(item => item.pageId === pageId)
-      this.record(pageId, compactJson({ type: 'act', action, ref: String(ref), frameUrl: safeUrl(page.url()), requiresValue: ['fill', 'select', 'press'].includes(action), expectsText: Boolean(expectedText) || undefined, expectsUrl: Boolean(expectedUrl) || undefined }))
-      return compactJson({ ok: true, pageId, ref: String(ref), refMode: 'aria', rebound: rebound || undefined, url: safeUrl(page.url()), urlChanged: before.url !== safeUrl(page.url()) || undefined, expectedText, expectedUrlMatched: Boolean(expectedUrl) || undefined, dialogs, downloads, popupPageIds, delta })
+      const downloads = await this.collectDownloads(before.downloads, pageId)
+      const frameUrl = safeUrl(typeof scope?.url === 'function' ? scope.url() : page.url())
+      this.record(pageId, compactJson({ type: 'act', action, role: meta?.role || undefined, name: meta?.name || undefined, frameUrl, requiresValue: ['fill', 'select', 'press'].includes(action), expectsText: Boolean(expectedText) || undefined, expectsUrl: Boolean(expectedUrl) || undefined }))
+      return compactJson({ ok: true, pageId, frameId: ariaFrameId || undefined, ref: String(ref), refMode: 'aria', rebound: rebound || undefined, url: safeUrl(page.url()), urlChanged: before.url !== safeUrl(page.url()) || undefined, expectedText, expectedUrlMatched: Boolean(expectedUrl) || undefined, dialogs, downloads, popupPageIds, delta })
     }
 
     // Route 2: Tracked element handle ref (interactive / form snapshots)
@@ -850,6 +894,9 @@ export class BrowserManager {
     await target.handle.evaluate(el => {
       try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }) } catch {}
     }).catch(() => {})
+    if (configured.visualHighlight !== false) {
+      await highlightTarget(page, target.handle, action)
+    }
 
     if (action === 'click') {
       await target.handle.click({ timeout: configured.timeoutMs })
@@ -885,7 +932,7 @@ export class BrowserManager {
     if (includeDelta && beforeAria !== undefined) await waitBrieflyForDomSettle(page, before.url, action)
     const afterAria = includeDelta && beforeAria !== undefined ? await this.captureAriaSnapshotText(page, pageId) : undefined
     const delta = computeAriaDelta(beforeAria, afterAria)
-    const popupPageIds = [...this.pages.keys()].filter(id => !before.pageIds.has(id)); const dialogs = this.dialogs.slice(before.dialogs).filter(item => item.pageId === pageId); const downloads = this.downloads.slice(before.downloads).filter(item => item.pageId === pageId)
+    const popupPageIds = [...this.pages.keys()].filter(id => !before.pageIds.has(id)); const dialogs = this.dialogs.slice(before.dialogs).filter(item => item.pageId === pageId); const downloads = await this.collectDownloads(before.downloads, pageId)
     this.record(pageId, compactJson({ type: 'act', action, role: target.role, name: target.name, frameUrl: safeUrl(frame.frame.url()), requiresValue: ['fill', 'select', 'press'].includes(action), expectsText: Boolean(expectedText) || undefined, expectsUrl: Boolean(expectedUrl) || undefined }))
     return compactJson({ ok: true, pageId, frameId: target.frameId, frameUrl: safeUrl(frame.frame.url()), url: safeUrl(page.url()), urlChanged: before.url !== safeUrl(page.url()) || undefined, expectedText, expectedUrlMatched: Boolean(expectedUrl) || undefined, dialogs, downloads, popupPageIds, delta })
   }
@@ -1504,7 +1551,7 @@ export class BrowserManager {
   }
   trajectory(pageId) { const value = this.trajectories.get(pageId); if (!value) throw new Error('The current page has no browser trajectory.'); return structuredClone(value) }
   record(pageId, step) { const value = this.trajectories.get(pageId); if (!value) return; value.steps.push(step); if (value.steps.length > 100) value.steps.splice(1, value.steps.length - 100) }
-  async screenshot(pageId) { const page = await this.page(pageId); const id = pageId || this.track(page); const directory = join(this.home, 'screenshots'); await mkdir(directory, { recursive: true }); const path = join(directory, `${Date.now()}.png`); await page.screenshot({ path, fullPage: false }); return { pageId: id, path, url: safeUrl(page.url()) } }
+  async screenshot(pageId) { const page = await this.page(pageId); const id = pageId || this.track(page); const directory = join(this.home, 'screenshots'); await mkdir(directory, { recursive: true }); const path = join(directory, `${Date.now()}.png`); await page.screenshot({ path, fullPage: false }); void pruneOldFiles(directory, 80); return { pageId: id, path, url: safeUrl(page.url()) } }
   async visualAct(options = {}) {
     const page = await this.page(options.pageId)
     const id = this.track(page)
@@ -1567,7 +1614,6 @@ export class BrowserManager {
     this.trajectories.delete(id)
     this.networkEntries.delete(id)
     this.consoleEntries.delete(id)
-    this.refSeq.delete(id)
     this.latestSnapshotMode.delete(id)
     this.ariaRefMeta.delete(id)
   }
@@ -1585,7 +1631,6 @@ export class BrowserManager {
     this.networkEntries.clear()
     this.networkRequests = new WeakMap()
     this.consoleEntries.clear()
-    this.refSeq.clear()
     this.latestSnapshotMode.clear()
     this.ariaRefMeta.clear()
     this.routes.clear()
@@ -1695,6 +1740,244 @@ export class BrowserManager {
     } catch {
       return null
     }
+  }
+  async collectDownloads(sinceIndex, pageId) {
+    const entries = this.downloads.slice(sinceIndex).filter(item => item.pageId === pageId)
+    await Promise.all(entries.map(entry => entry._savePromise
+      ? Promise.race([entry._savePromise, new Promise(resolve => setTimeout(resolve, 3000))])
+      : Promise.resolve()))
+    return entries.map(({ pageId: pid, suggestedFilename, state, path, error }) => compactJson({
+      pageId: pid,
+      suggestedFilename,
+      state,
+      path,
+      error,
+    }))
+  }
+  async listLivePages() {
+    if (!this.context || this.pages.size === 0) {
+      return { active: Boolean(this.context), pages: [] }
+    }
+    const pages = await Promise.all([...this.pages].map(async ([id, page]) => ({
+      id,
+      url: safeUrl(page.url()),
+      rawUrl: (() => { try { const u = new URL(page.url()); return ['http:', 'https:'].includes(u.protocol) ? u.href : page.url() } catch { return page.url() } })(),
+      title: cleanText(await page.title().catch(() => ''), 200),
+      viewport: page.viewportSize() || undefined,
+    })))
+    return { active: true, pages }
+  }
+  async attachScreencast(requestedPageId, onFrame, options = {}) {
+    if (!this.context || this.pages.size === 0) return null
+    let pageId = requestedPageId && this.pages.has(requestedPageId)
+      ? requestedPageId
+      : this.pages.keys().next().value
+    const page = this.pages.get(pageId)
+    if (!page || page.isClosed?.()) return null
+    const context = page.context?.()
+    if (!context || typeof context.newCDPSession !== 'function') return null
+
+    let cdp = await context.newCDPSession(page)
+    let stopped = false
+    let restarting = false
+    const quality = Math.min(Math.max(Number(options.quality) || 65, 25), 90)
+    const maxWidth = Math.min(Math.max(Number(options.maxWidth) || 1280, 320), 1920)
+    const maxHeight = Math.min(Math.max(Number(options.maxHeight) || 800, 240), 1200)
+
+    const emitFrame = (data, meta = {}) => {
+      if (stopped || !data) return
+      const vp = page.viewportSize() || {}
+      onFrame({
+        pageId,
+        data,
+        width: meta.deviceWidth || vp.width || maxWidth,
+        height: meta.deviceHeight || vp.height || maxHeight,
+        url: safeUrl(page.url()),
+        timestamp: Date.now(),
+      })
+    }
+
+    const onScreencastFrame = async payload => {
+      if (stopped) return
+      if (payload?.sessionId !== undefined) {
+        cdp?.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {})
+      }
+      if (payload?.data) emitFrame(payload.data, payload.metadata)
+    }
+
+    const captureImmediateFrame = async () => {
+      if (stopped || page.isClosed?.()) return
+      try {
+        const snap = await cdp?.send('Page.captureScreenshot', { format: 'jpeg', quality })
+        if (snap?.data) {
+          emitFrame(snap.data)
+          return
+        }
+      } catch {}
+      try {
+        const buf = await page.screenshot({ type: 'jpeg', quality, fullPage: false })
+        if (buf?.length) emitFrame(buf.toString('base64'))
+      } catch {}
+    }
+
+    const startOnCurrentSession = async () => {
+      await cdp.send('Page.startScreencast', {
+        format: 'jpeg',
+        quality,
+        maxWidth,
+        maxHeight,
+        everyNthFrame: 1,
+      })
+    }
+
+    const restartAfterNavigation = async () => {
+      if (stopped || restarting || page.isClosed?.()) return
+      restarting = true
+      try {
+        await new Promise(resolve => setTimeout(resolve, 120))
+        if (stopped || page.isClosed?.()) return
+        try {
+          await cdp.send('Page.stopScreencast').catch(() => {})
+          await startOnCurrentSession()
+        } catch {
+          // Cross-site navigation may swap targets; recreate CDP session cleanly
+          const oldCdp = cdp
+          oldCdp?.off?.('Page.screencastFrame', onScreencastFrame)
+          await oldCdp?.detach?.().catch(() => {})
+          if (stopped || page.isClosed?.()) return
+          cdp = await context.newCDPSession(page)
+          cdp.on('Page.screencastFrame', onScreencastFrame)
+          await startOnCurrentSession().catch(() => {})
+        }
+        await captureImmediateFrame()
+      } finally {
+        restarting = false
+      }
+    }
+
+    cdp.on('Page.screencastFrame', onScreencastFrame)
+    const onFrameNavigated = frame => {
+      if (!stopped && frame === page.mainFrame()) void restartAfterNavigation()
+    }
+    const onPageLoaded = () => {
+      if (!stopped) void captureImmediateFrame()
+    }
+    const onClose = () => { void stop() }
+    page.on?.('framenavigated', onFrameNavigated)
+    page.on?.('domcontentloaded', onPageLoaded)
+    page.on?.('load', onPageLoaded)
+    page.once('close', onClose)
+
+    const stop = async () => {
+      if (stopped) return
+      stopped = true
+      page.off?.('framenavigated', onFrameNavigated)
+      page.off?.('domcontentloaded', onPageLoaded)
+      page.off?.('load', onPageLoaded)
+      page.off?.('close', onClose)
+      cdp?.off?.('Page.screencastFrame', onScreencastFrame)
+      await cdp?.send('Page.stopScreencast').catch(() => {})
+      await cdp?.detach?.().catch(() => {})
+    }
+
+    try {
+      await startOnCurrentSession()
+      // Emit one immediate frame so static pages render right away without waiting for next repaint
+      await captureImmediateFrame()
+    } catch (err) {
+      await stop()
+      throw err
+    }
+    return { pageId, stop }
+  }
+  async liveInput(payload = {}) {
+    const action = String(payload.action || '')
+    if (action === 'open-blank' || action === 'new-tab') {
+      const context = await this.ensureContext()
+      const page = (action === 'open-blank' && this.pages.size > 0)
+        ? this.pages.values().next().value
+        : await context.newPage()
+      const pageId = this.track(page)
+      const live = await this.listLivePages()
+      return { ok: true, pageId, ...live }
+    }
+    if (action === 'close-tab') {
+      const targetId = payload.pageId
+      if (!targetId || !this.pages.has(targetId)) throw new Error('Unknown page id.')
+      await this.pages.get(targetId).close()
+      const live = await this.listLivePages()
+      return { ok: true, ...live }
+    }
+    const targetId = payload.pageId && this.pages.has(payload.pageId)
+      ? payload.pageId
+      : this.pages.keys().next().value
+    if (!targetId) throw new Error('No active browser page.')
+    const page = this.pages.get(targetId)
+    if (!page || page.isClosed?.()) throw new Error('Active page is closed.')
+
+    if (action === 'navigate') {
+      let rawUrl = String(payload.url || '').trim()
+      if (!rawUrl) throw new Error('URL is required.')
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) rawUrl = `https://${rawUrl}`
+      const parsed = new URL(rawUrl)
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        throw new Error('Use an HTTP(S) URL without embedded credentials.')
+      }
+      await page.goto(parsed.href, { waitUntil: 'domcontentloaded' })
+      return { ok: true, pageId: targetId, ...(await this.listLivePages()) }
+    }
+    if (action === 'back') {
+      await page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => null)
+      return { ok: true, pageId: targetId, ...(await this.listLivePages()) }
+    }
+    if (action === 'forward') {
+      await page.goForward({ waitUntil: 'domcontentloaded' }).catch(() => null)
+      return { ok: true, pageId: targetId, ...(await this.listLivePages()) }
+    }
+    if (action === 'reload') {
+      await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => null)
+      return { ok: true, pageId: targetId, ...(await this.listLivePages()) }
+    }
+
+    const resolveLivePoint = async () => {
+      const vp = page.viewportSize() || await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => ({ width: 1280, height: 800 }))
+      const w = Math.max(vp.width || 1280, 1)
+      const h = Math.max(vp.height || 800, 1)
+      const nx = Math.max(0, Math.min(1, Number(payload.nx) || 0))
+      const ny = Math.max(0, Math.min(1, Number(payload.ny) || 0))
+      return { x: Math.round(nx * (w - 1)), y: Math.round(ny * (h - 1)) }
+    }
+
+    if (action === 'mouse') {
+      const { x, y } = await resolveLivePoint()
+      const button = ['left', 'right', 'middle'].includes(payload.button) ? payload.button : 'left'
+      const eventType = String(payload.eventType || 'click')
+      if (eventType === 'move') await page.mouse.move(x, y)
+      else if (eventType === 'down') { await page.mouse.move(x, y); await page.mouse.down({ button }) }
+      else if (eventType === 'up') { await page.mouse.move(x, y); await page.mouse.up({ button }) }
+      else if (eventType === 'dblclick') await page.mouse.dblclick(x, y, { button })
+      else await page.mouse.click(x, y, { button })
+      return { ok: true, pageId: targetId, x, y }
+    }
+    if (action === 'wheel') {
+      const { x, y } = await resolveLivePoint()
+      const dx = Number.isFinite(Number(payload.deltaX)) ? Number(payload.deltaX) : 0
+      const dy = Number.isFinite(Number(payload.deltaY)) ? Number(payload.deltaY) : 0
+      await page.mouse.move(x, y)
+      await page.mouse.wheel(dx, dy)
+      return { ok: true, pageId: targetId }
+    }
+    if (action === 'key') {
+      if (typeof payload.text === 'string' && payload.text.length > 0) {
+        await page.keyboard.insertText(payload.text)
+      } else if (typeof payload.key === 'string' && payload.key.length > 0) {
+        await page.keyboard.press(payload.key)
+      } else {
+        throw new Error('key or text is required.')
+      }
+      return { ok: true, pageId: targetId }
+    }
+    throw new Error(`Unsupported live input action: ${action}`)
   }
   async viewport(options = {}) {
     const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : defaults
@@ -1978,7 +2261,7 @@ export function losslessJson(value) {
 }
 
 function compactJson(value) { return losslessJson(value) }
-function cleanText(value, max) { return String(value || '').trim().replace(/\s+/g, ' ').slice(0, max) }
+function cleanText(value, max) { return String(value || '').replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '').trim().replace(/\s+/g, ' ').slice(0, max) }
 function safeUrl(value) { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) ? `${url.origin}${url.pathname}` : url.protocol } catch { return '' } }
 function networkUrl(value) { try { const url = new URL(value); return { url: safeUrl(value), queryKeys: [...new Set(url.searchParams.keys())].slice(0, 30) } } catch { return { url: safeUrl(value), queryKeys: [] } } }
 function projectNetworkEntry(entry) { return compactJson({ id: entry.id, pageId: entry.pageId, method: entry.method, resourceType: entry.resourceType, url: entry.url, queryKeys: entry.queryKeys, status: entry.status, statusText: entry.statusText, contentType: entry.contentType, state: entry.state, durationMs: entry.durationMs, transferBytes: entry.transferBytes, failure: entry.failure }) }
