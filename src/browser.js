@@ -1919,9 +1919,35 @@ export class BrowserManager {
     }
     return { pageId, stop }
   }
+  async ensureLocalCdpReady() {
+    if (this.context) return
+    const configured = typeof this.settings?.read === 'function' ? await this.settings.read() : defaults
+    if (configured.connectionMode !== 'cdp') return
+    const endpoint = String(configured.cdpEndpoint || '').trim()
+    let port = 9222
+    if (endpoint) {
+      let parsed
+      try { parsed = new URL(endpoint) } catch { return }
+      if (!['http:', 'https:'].includes(parsed.protocol)) return
+      const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      if (!['127.0.0.1', 'localhost', '::1'].includes(host)) return
+      if (parsed.port) {
+        const candidate = Number(parsed.port)
+        if (!Number.isInteger(candidate) || candidate < 1024 || candidate > 65535) return
+        port = candidate
+      }
+      const existing = await probeCdpHttp(endpoint, 1500)
+      if (existing.ok) return
+    }
+    const launched = await this.launchDebugBrowser(port)
+    if (launched?.endpoint && launched.endpoint !== endpoint && typeof this.settings?.write === 'function') {
+      await this.settings.write({ ...configured, connectionMode: 'cdp', cdpEndpoint: launched.endpoint })
+    }
+  }
   async liveInput(payload = {}) {
     const action = String(payload.action || '')
     if (action === 'open-blank' || action === 'new-tab') {
+      await this.ensureLocalCdpReady()
       const context = await this.ensureContext()
       const page = (action === 'open-blank' && this.pages.size > 0)
         ? this.pages.values().next().value

@@ -227,3 +227,92 @@ test('createWebHandler strips ANSI escape sequences from rejected error messages
   assert.equal(res.error.message.includes('[2m'), false)
   assert.match(res.error.message, /ECONNREFUSED/)
 })
+
+test('liveInput open-blank auto-launches local loopback CDP browser but skips remote hosts', async () => {
+  const closedPort = await findFreePort()
+  const settingsData = { ...defaults, connectionMode: 'cdp', cdpEndpoint: `http://127.0.0.1:${closedPort}` }
+  const settings = {
+    read: async () => settingsData,
+    write: async next => { Object.assign(settingsData, next) },
+  }
+  const manager = new BrowserManager(settings, '')
+  const launchedPorts = []
+  manager.launchDebugBrowser = async port => {
+    launchedPorts.push(port)
+    return { endpoint: `http://127.0.0.1:${port + 1}`, port: port + 1, alreadyRunning: false, browser: 'Chrome' }
+  }
+  const fakePage = {
+    url: () => 'about:blank',
+    title: async () => '',
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    frames: () => [],
+    on: () => {},
+  }
+  manager.ensureContext = async () => {
+    manager.context = { newPage: async () => fakePage }
+    return manager.context
+  }
+
+  const res = await manager.liveInput({ action: 'open-blank' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(launchedPorts, [closedPort])
+  assert.equal(settingsData.cdpEndpoint, `http://127.0.0.1:${closedPort + 1}`)
+
+  // Remote host must never trigger local launchDebugBrowser
+  const remoteManager = new BrowserManager({
+    read: async () => ({ ...defaults, connectionMode: 'cdp', cdpEndpoint: 'http://192.0.2.10:9222' }),
+  }, '')
+  let remoteLaunched = false
+  remoteManager.launchDebugBrowser = async () => { remoteLaunched = true; return {} }
+  await remoteManager.ensureLocalCdpReady()
+  assert.equal(remoteLaunched, false)
+})
+
+test('plugin apply registers /playwright-browser via connection.rpc and /playwright-live via webServer without duplicate routes', async () => {
+  const { apply } = await import('../src/index.js')
+  const registeredPrefixes = new Set()
+  const rpcChannels = []
+  const disposers = []
+  const scope = {
+    connection: {
+      rpc: {
+        handle(channel) {
+          if (registeredPrefixes.has(channel)) throw new Error(`duplicate prefix route "${channel}"`)
+          registeredPrefixes.add(channel)
+          rpcChannels.push(channel)
+          return () => { registeredPrefixes.delete(channel) }
+        },
+      },
+    },
+    webServer: {
+      register(route) {
+        if (registeredPrefixes.has(route.path)) throw new Error(`duplicate prefix route "${route.path}"`)
+        registeredPrefixes.add(route.path)
+        return () => { registeredPrefixes.delete(route.path) }
+      },
+    },
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+  }
+  const ctx = {
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+    inject(deps, cb) {
+      if (deps.includes('connection') && deps.includes('webServer')) cb(scope)
+    },
+    skills: { register: () => () => {} },
+    tools: { register: () => () => {} },
+  }
+  await apply(ctx, { dataDir: '' })
+  assert.deepEqual(rpcChannels, ['/playwright-browser'])
+  assert.equal(registeredPrefixes.has('/playwright-browser'), true)
+  assert.equal(registeredPrefixes.has('/playwright-live'), true)
+  for (const dispose of disposers) await dispose()
+})
+
