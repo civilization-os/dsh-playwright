@@ -51,6 +51,11 @@ export function createWebHandler(settings, browser, runbooks) {
         signal?.throwIfAborted()
         return { ok: true, value }
       }
+      if (endpoint === 'live-frame') {
+        const value = await browser.captureLiveFrame(payload?.pageId, payload)
+        signal?.throwIfAborted()
+        return { ok: true, value }
+      }
       if (endpoint === 'live-input') {
         const value = await browser.liveInput(payload)
         signal?.throwIfAborted()
@@ -104,6 +109,30 @@ export function createWebHandler(settings, browser, runbooks) {
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 function stripAnsi(value) { return String(value || '').replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '') }
 
+/** Dedicated HTTP SSE handler mounted outside /playwright-browser so it never collides with DSH connection.rpc routes. */
+export function createLiveStreamHttpHandler(browser) {
+  return async (req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { allow: 'GET, OPTIONS' })
+      res.end()
+      return
+    }
+    if (req.method !== 'GET') {
+      res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: { message: 'Method Not Allowed' } }))
+      return
+    }
+    const parsedUrl = new URL(req.url ?? '/', 'http://dsh.internal')
+    const pathname = parsedUrl.pathname
+    if (pathname !== '/playwright-live/stream' && pathname !== '/stream') {
+      res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ ok: false, error: { message: 'Not Found' } }))
+      return
+    }
+    return handleLiveStream(req, res, browser, parsedUrl.searchParams.get('pageId') || undefined)
+  }
+}
+
 /** HTTP server route handler that satisfies DSH WebServer and RPC envelope protocols. */
 export function createWebHttpHandler(settings, browser, runbooks) {
   const handler = createWebHandler(settings, browser, runbooks)
@@ -117,7 +146,7 @@ export function createWebHttpHandler(settings, browser, runbooks) {
     }
     const parsedUrl = new URL(req.url ?? '/', 'http://dsh.internal')
     const pathname = parsedUrl.pathname
-    if (req.method === 'GET' && pathname === '/playwright-browser/live/stream') {
+    if (req.method === 'GET' && (pathname === '/playwright-live/stream' || pathname === '/playwright-browser/live/stream')) {
       return handleLiveStream(req, res, browser, parsedUrl.searchParams.get('pageId') || undefined)
     }
     if (req.method !== 'POST') {

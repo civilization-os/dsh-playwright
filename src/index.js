@@ -6,7 +6,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { BrowserManager, losslessJson } from './browser.js'
 import { SettingsStore } from './settings.js'
 import { RunbookStore } from './runbooks.js'
-import { createWebHandler, createWebHttpHandler } from './web.js'
+import { createWebHandler, createWebHttpHandler, createLiveStreamHttpHandler } from './web.js'
 
 export const name = 'playwright-browser'
 export const inject = ['tools', 'skills']
@@ -31,8 +31,14 @@ export async function apply(ctx, config) {
   ctx.effect(() => () => browser.dispose())
   const webHandler = createWebHandler(settings, browser, runbooks)
   const httpHandler = createWebHttpHandler(settings, browser, runbooks)
+  const liveStreamHandler = createLiveStreamHttpHandler(browser)
   ctx.inject(['connection'], web => web.connection.rpc.handle('/playwright-browser', webHandler))
   ctx.inject(['webServer'], hostCtx => {
+    hostCtx.effect(() => hostCtx.webServer.register({
+      kind: 'prefix',
+      path: '/playwright-live',
+      handler: liveStreamHandler,
+    }), 'playwright-browser: /playwright-live route')
     hostCtx.effect(() => hostCtx.webServer.register({
       kind: 'prefix',
       path: '/playwright-browser',

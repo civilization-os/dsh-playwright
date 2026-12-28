@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BrowserManager, computeAriaDelta } from '../src/browser.js'
-import { createWebHttpHandler } from '../src/web.js'
+import { createWebHandler, createWebHttpHandler, createLiveStreamHttpHandler } from '../src/web.js'
 import { defaults } from '../src/settings.js'
 import { launchTestBrowser } from './browser.helper.js'
 
@@ -340,6 +340,42 @@ test('live screencast streams JPEG frames, SSE endpoint delivers meta/frame, and
   const joined = written.join('')
   assert.match(joined, /event: meta/)
   assert.match(joined, /event: frame/)
+
+  // 4. Dedicated non-colliding SSE handler accepts /playwright-live/stream and prefix-stripped /stream
+  const liveHandler = createLiveStreamHttpHandler(manager)
+  for (const streamUrl of [`/playwright-live/stream?pageId=${pageId}`, `/stream?pageId=${pageId}`]) {
+    const lReq = new EventEmitter()
+    lReq.method = 'GET'
+    lReq.url = streamUrl
+    const lRes = new EventEmitter()
+    const lWritten = []
+    lRes.writableEnded = false
+    lRes.writeHead = () => {}
+    lRes.write = chunk => { lWritten.push(String(chunk)) }
+    lRes.end = () => { lRes.writableEnded = true }
+    await liveHandler(lReq, lRes)
+    await new Promise(resolve => setTimeout(resolve, 120))
+    lReq.emit('close')
+    await new Promise(resolve => setTimeout(resolve, 40))
+    const out = lWritten.join('')
+    assert.match(out, /event: meta/)
+    assert.match(out, /event: frame/)
+  }
+
+  let badMethodStatus
+  await liveHandler(
+    { method: 'POST', url: '/playwright-live/stream' },
+    { writeHead(s) { badMethodStatus = s }, end() {} },
+  )
+  assert.equal(badMethodStatus, 405)
+
+  // 5. RPC live-frame fallback returns pages + JPEG frame without SSE
+  const rpcHandler = createWebHandler({ read: async () => defaults }, manager, { catalog: async () => [] })
+  const frameRes = await rpcHandler('live-frame', { pageId })
+  assert.equal(frameRes.ok, true)
+  assert.equal(frameRes.value.pageId, pageId)
+  assert.equal(frameRes.value.pages.length, 1)
+  assert.ok(frameRes.value.frame?.data?.length > 100)
 })
 
 test('browser_act saves triggered downloads to disk and renders action highlight overlay', async t => {

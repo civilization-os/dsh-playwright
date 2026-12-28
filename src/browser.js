@@ -1767,6 +1767,35 @@ export class BrowserManager {
     })))
     return { active: true, pages }
   }
+  async captureLiveFrame(requestedPageId, options = {}) {
+    const live = await this.listLivePages()
+    const pageId = (requestedPageId && live.pages.some(p => p.id === requestedPageId))
+      ? requestedPageId
+      : live.pages[0]?.id || ''
+    if (!pageId) return { active: live.active, pageId: '', pages: live.pages, frame: null }
+    const page = this.pages.get(pageId)
+    if (!page || page.isClosed?.()) return { active: live.active, pageId: '', pages: live.pages, frame: null }
+    const quality = Math.min(Math.max(Number(options.quality) || 65, 25), 90)
+    const vp = page.viewportSize() || {}
+    let data = ''
+    try {
+      const buf = await page.screenshot({ type: 'jpeg', quality, fullPage: false, timeout: 3000 })
+      if (buf?.length) data = buf.toString('base64')
+    } catch {}
+    return {
+      active: live.active,
+      pageId,
+      pages: live.pages,
+      frame: data ? {
+        pageId,
+        data,
+        width: vp.width || 1280,
+        height: vp.height || 800,
+        url: safeUrl(page.url()),
+        timestamp: Date.now(),
+      } : null,
+    }
+  }
   async attachScreencast(requestedPageId, onFrame, options = {}) {
     if (!this.context || this.pages.size === 0) return null
     let pageId = requestedPageId && this.pages.has(requestedPageId)

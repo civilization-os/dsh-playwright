@@ -9,7 +9,8 @@ const namespace = 'settings.playwright-browser'
 const pollIntervalMs = 3000
 
 export function apply(ctx) {
-  const controller = new BrowserController((endpoint, args, signal) => ctx.connection.rpc.call('/playwright-browser', endpoint, args, signal))
+  const rpcCall = (endpoint, args, signal) => ctx.connection.rpc.call('/playwright-browser', endpoint, args, signal)
+  const controller = new BrowserController(rpcCall)
   ctx.effect(() => ctx.locale.register(namespace, { zh, en }))
   ctx.effect(() => () => controller.dispose())
   ctx.effect(() => {
@@ -21,7 +22,7 @@ export function apply(ctx) {
   ctx.on('connection/reset', () => { void controller.request('status') })
   const t = ctx.locale.bind(namespace)
   const PANEL_ID = 'playwright-browser'
-  const face = () => ({ hooks: { browser: controller }, request: (endpoint, args, options) => controller.request(endpoint, args, options) })
+  const face = () => ({ hooks: { browser: controller }, request: (endpoint, args, options) => controller.request(endpoint, args, options), rpcCall })
 
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: PANEL_ID, locale: namespace,
@@ -36,7 +37,7 @@ export function apply(ctx) {
   const LIVE_TAB_ID = '@civilization/deepseek-harness-playwright:live'
   ctx.inject(['sidebarRightTabs'], scope => {
     const SidebarTitle = props => <LiveSidebarTitle t={props?.t || t} />
-    const SidebarPane = props => <LiveSidebarPane t={props?.t || t} />
+    const SidebarPane = props => <LiveSidebarPane rpcCall={rpcCall} t={props?.t || t} />
     scope.effect(() => scope.sidebarRightTabs.register({
       id: LIVE_TAB_ID,
       kind: 'playwright-live',
@@ -70,9 +71,9 @@ function LiveSidebarTitle({ t }) {
   </>
 }
 
-function LiveSidebarPane({ t }) {
+function LiveSidebarPane({ rpcCall, t }) {
   return <div className="dsh-pw-sidebar-live">
-    <LiveViewWorkbench compact t={t} />
+    <LiveViewWorkbench compact rpcCall={rpcCall} t={t} />
   </div>
 }
 
@@ -166,7 +167,7 @@ function ToastBar({ state, t }) {
 
 /* ── Root Page Shell ───────────────────────────────────────────────────────── */
 
-export function PlaywrightPage({ t, useBrowser, request }) {
+export function PlaywrightPage({ t, useBrowser, request, rpcCall }) {
   const state = useBrowser(value => value)
   const [activeTab, setActiveTab] = useState('settings')
   const [draft, setDraft] = useState(state.configured)
@@ -564,7 +565,7 @@ export function PlaywrightPage({ t, useBrowser, request }) {
               </div>
             </div>
           </section>
-        </section> : activeTab === 'live' ? <LiveViewWorkbench state={state} t={t} /> : <RunbookWorkbench state={state} request={request} t={t} />}
+        </section> : activeTab === 'live' ? <LiveViewWorkbench state={state} rpcCall={rpcCall} t={t} /> : <RunbookWorkbench state={state} request={request} t={t} />}
       </main>
     </div>
   </div>
@@ -572,13 +573,14 @@ export function PlaywrightPage({ t, useBrowser, request }) {
 
 /* ── Live View Workbench (CDP Screencast + Interactive Takeover) ───────────── */
 
-function LiveViewWorkbench({ compact = false, t }) {
+function LiveViewWorkbench({ compact = false, rpcCall, t }) {
   const [pages, setPages] = useState([])
   const [selectedPageId, setSelectedPageId] = useState('')
   const [frame, setFrame] = useState(null)
   const [urlInput, setUrlInput] = useState('')
   const [urlEditing, setUrlEditing] = useState(false)
   const [streamReady, setStreamReady] = useState(false)
+  const [transport, setTransport] = useState('sse')
   const [focused, setFocused] = useState(false)
   const [busy, setBusy] = useState(false)
   const [liveError, setLiveError] = useState('')
@@ -590,6 +592,11 @@ function LiveViewWorkbench({ compact = false, t }) {
   const lastMoveRef = useRef(0)
   const urlEditingRef = useRef(false)
   const navigatingRef = useRef(false)
+  const rpcCallRef = useRef(rpcCall)
+  rpcCallRef.current = rpcCall
+  const selectedPageIdRef = useRef(selectedPageId)
+  selectedPageIdRef.current = selectedPageId
+  const refreshFrameRef = useRef(null)
 
   useEffect(() => {
     urlEditingRef.current = urlEditing
@@ -601,31 +608,122 @@ function LiveViewWorkbench({ compact = false, t }) {
     return () => document.removeEventListener('visibilitychange', onVisibility)
   }, [])
 
+  const callLiveRpc = async (endpoint, payload = {}, signal) => {
+    if (typeof rpcCallRef.current === 'function') {
+      const result = await rpcCallRef.current(endpoint, payload, signal)
+      if (result && typeof result === 'object' && Object.hasOwn(result, 'ok')) return result
+      const msg = result?.error?.message || (typeof result?.error === 'string' ? result.error : result?.message)
+      return { ok: false, error: { message: msg || 'Invalid RPC response.' } }
+    }
+    const res = await fetch(`/playwright-browser/${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })
+    const text = await res.text().catch(() => '')
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'ok')) return parsed
+      const msg = parsed?.error?.message || (typeof parsed?.error === 'string' ? parsed.error : parsed?.message)
+      return { ok: false, error: { message: msg || `HTTP ${res.status}` } }
+    } catch {
+      const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 160)
+      return { ok: false, error: { message: snippet ? `HTTP ${res.status}: ${snippet}` : `HTTP ${res.status}` } }
+    }
+  }
+
+  const applyLiveMeta = meta => {
+    const nextPages = Array.isArray(meta?.pages) ? meta.pages : []
+    setPages(nextPages)
+    setStreamReady(true)
+    const currentSelected = selectedPageIdRef.current
+    if (meta?.pageId && meta.pageId !== currentSelected) {
+      setSelectedPageId(meta.pageId)
+    } else if (!meta?.pageId && nextPages.length === 0) {
+      setFrame(null)
+      setSelectedPageId('')
+    }
+    const active = nextPages.find(p => p.id === (meta?.pageId || currentSelected)) || nextPages[0]
+    if (active && !urlEditingRef.current && !navigatingRef.current) {
+      setUrlInput(active.rawUrl || active.url || '')
+    }
+  }
+
   useEffect(() => {
     if (!visible) {
       setStreamReady(false)
+      refreshFrameRef.current = null
       return undefined
     }
+
+    if (transport === 'rpc' && typeof rpcCallRef.current === 'function') {
+      let cancelled = false
+      let timer = null
+      let inFlight = false
+      const abort = new AbortController()
+
+      const pollOnce = async () => {
+        if (cancelled || inFlight) return
+        inFlight = true
+        let hasPages = false
+        try {
+          const json = await callLiveRpc('live-frame', { pageId: selectedPageIdRef.current || undefined }, abort.signal)
+          if (cancelled) return
+          if (json?.ok && json.value) {
+            applyLiveMeta(json.value)
+            hasPages = Array.isArray(json.value.pages) && json.value.pages.length > 0
+            if (json.value.frame?.data) {
+              setFrame(json.value.frame)
+              setLiveError('')
+            } else if (!hasPages) {
+              setFrame(null)
+            }
+          }
+        } catch {}
+        finally {
+          inFlight = false
+          if (!cancelled) {
+            timer = window.setTimeout(() => { void pollOnce() }, hasPages ? 500 : 1500)
+          }
+        }
+      }
+
+      refreshFrameRef.current = () => {
+        if (cancelled) return
+        if (timer) window.clearTimeout(timer)
+        timer = window.setTimeout(() => { void pollOnce() }, 80)
+      }
+      void pollOnce()
+      return () => {
+        cancelled = true
+        refreshFrameRef.current = null
+        if (timer) window.clearTimeout(timer)
+        abort.abort()
+      }
+    }
+
+    refreshFrameRef.current = null
     const query = selectedPageId ? `?pageId=${encodeURIComponent(selectedPageId)}` : ''
-    const es = new EventSource(`/playwright-browser/live/stream${query}`)
+    const es = new EventSource(`/playwright-live/stream${query}`)
     setLiveError('')
+    let received = false
+    let closed = false
+
+    const fallbackToRpc = () => {
+      if (closed || received || typeof rpcCallRef.current !== 'function') return
+      closed = true
+      es.close()
+      setTransport('rpc')
+    }
+
+    const startupTimer = window.setTimeout(fallbackToRpc, 2500)
 
     const onMeta = event => {
       try {
-        const meta = JSON.parse(event.data)
-        const nextPages = Array.isArray(meta.pages) ? meta.pages : []
-        setPages(nextPages)
-        setStreamReady(true)
-        if (meta.pageId && meta.pageId !== selectedPageId) {
-          setSelectedPageId(meta.pageId)
-        } else if (!meta.pageId && nextPages.length === 0) {
-          setFrame(null)
-          setSelectedPageId('')
-        }
-        const active = nextPages.find(p => p.id === (meta.pageId || selectedPageId)) || nextPages[0]
-        if (active && !urlEditingRef.current && !navigatingRef.current) {
-          setUrlInput(active.rawUrl || active.url || '')
-        }
+        received = true
+        window.clearTimeout(startupTimer)
+        applyLiveMeta(JSON.parse(event.data))
       } catch {}
     }
 
@@ -633,6 +731,8 @@ function LiveViewWorkbench({ compact = false, t }) {
       try {
         const payload = JSON.parse(event.data)
         if (!payload?.data) return
+        received = true
+        window.clearTimeout(startupTimer)
         setFrame(payload)
         setStreamReady(true)
         setLiveError('')
@@ -644,20 +744,24 @@ function LiveViewWorkbench({ compact = false, t }) {
         if (event?.data) {
           const parsed = JSON.parse(event.data)
           if (parsed?.message) setLiveError(parsed.message)
+          return
         }
       } catch {}
+      fallbackToRpc()
     }
 
     es.addEventListener('meta', onMeta)
     es.addEventListener('frame', onFrame)
     es.addEventListener('error', onStreamError)
     return () => {
+      closed = true
+      window.clearTimeout(startupTimer)
       es.removeEventListener('meta', onMeta)
       es.removeEventListener('frame', onFrame)
       es.removeEventListener('error', onStreamError)
       es.close()
     }
-  }, [selectedPageId, visible])
+  }, [selectedPageId, visible, transport])
 
   const activePage = pages.find(p => p.id === selectedPageId) || pages[0]
   const activePageId = activePage?.id || selectedPageId
@@ -672,12 +776,7 @@ function LiveViewWorkbench({ compact = false, t }) {
     if (trackBusy) setBusy(true)
     setLiveError('')
     try {
-      const res = await fetch('/playwright-browser/live-input', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      const json = await res.json().catch(() => ({ ok: false }))
+      const json = await callLiveRpc('live-input', payload)
       if (!json.ok) {
         setLiveError(json.error?.message || t('failed'))
         return false
@@ -690,6 +789,7 @@ function LiveViewWorkbench({ compact = false, t }) {
         setSelectedPageId(json.value?.pages?.[0]?.id || '')
         setFrame(null)
       }
+      refreshFrameRef.current?.()
       return true
     } catch (err) {
       setLiveError(err?.message || t('failed'))
